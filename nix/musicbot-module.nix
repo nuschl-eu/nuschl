@@ -228,11 +228,9 @@ in
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         CapabilityBoundingSet = "";
-        # The web listener, and the UDP sockets of the voice connections.
-        SocketBindAllow = [
-          "tcp:${toString cfg.port}"
-          "udp"
-        ];
+        # The web listener's port. A voice connection's UDP socket binds port 0,
+        # which a port rule still allows, so no UDP port needs listing.
+        SocketBindAllow = [ "tcp:${toString cfg.port}" ];
         SocketBindDeny = "any";
         SystemCallArchitectures = "native";
         SystemCallFilter = [

@@ -313,7 +313,9 @@ so an untransmitted frame cannot become hidden predictive encoder history.
 The NixOS service retains DynamicUser, ProtectSystem=strict, ProtectHome,
 PrivateDevices, NoNewPrivileges, empty capabilities, MDWE and its syscall filter.
 Namespace setup is restricted to the kinds used by bubblewrap; mount/unshare/setns/
-capset are explicitly permitted. AF_NETLINK is needed to initialize the child's
+capset are explicitly permitted. The service may bind only its web port (TCP): a
+voice connection's UDP socket binds port 0, which a port rule still allows, so no
+UDP port is listed. AF_NETLINK is needed to initialize the child's
 private loopback. The parent uses ProcSubset=all so bwrap can read overflow IDs.
 ProtectProc=invisible remains enabled. ProtectHostname=private preserves UTS
 isolation. ProtectKernelTunables/ProtectKernelLogs are disabled because their
