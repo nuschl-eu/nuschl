@@ -29,12 +29,13 @@ use axum::{
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use uuid::Uuid;
@@ -1128,6 +1129,61 @@ async fn events(
     Ok(response)
 }
 
+/// How long a built state is reused: the page paints the position forward from
+/// arrival, so one older than the coalescing window shows the position behind.
+const SNAPSHOT_FOR: Duration = COALESCE;
+/// How long an owner's state is kept at all: a revoked link's is swept by the
+/// first build that runs after it ages out.
+const SNAPSHOT_KEPT: Duration = Duration::from_secs(60);
+
+/// The state JSON per link owner, built once per change for every viewer that
+/// asks: building it walks each player's queue and clones every entry.
+#[derive(Default)]
+pub struct Snapshots(Mutex<HashMap<String, Built>>);
+
+/// One viewer's reply: the change it describes and when it was built.
+struct Built {
+    version: u64,
+    at: Instant,
+    state: Arc<str>,
+}
+
+impl Snapshots {
+    /// The state for `you`, built for change `version`; an earlier one that is
+    /// still within [`SNAPSHOT_FOR`] is reused. A reply carries the playback
+    /// position, which moves with time, so it never outlives that window.
+    /// `None` when it cannot be built: nothing is kept for the next viewer.
+    pub fn state(
+        &self,
+        you: &str,
+        version: u64,
+        build: impl FnOnce() -> Option<Arc<str>>,
+    ) -> Option<Arc<str>> {
+        let now = Instant::now();
+        let mut entries = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, built| now.duration_since(built.at) < SNAPSHOT_KEPT);
+        if let Some(built) = entries.get(you)
+            && built.version == version
+            && now.duration_since(built.at) < SNAPSHOT_FOR
+        {
+            return Some(built.state.clone());
+        }
+        let state = build()?;
+        entries.insert(
+            you.to_owned(),
+            Built {
+                version,
+                at: now,
+                state: state.clone(),
+            },
+        );
+        Some(state)
+    }
+}
+
 fn state_stream(
     bot: Arc<Bot>,
     token: String,
@@ -1144,12 +1200,14 @@ fn state_stream(
                 }
                 tokio::time::sleep(COALESCE).await;
             }
-            changes.borrow_and_update();
+            let version = *changes.borrow_and_update();
             let owner = owner(&bot, &token).ok()?;
-            let event = Event::default()
-                .event("state")
-                .json_data(snapshot(&bot, &owner.name))
-                .ok()?;
+            let state = bot.snapshots.state(&owner.name, version, || {
+                serde_json::to_string(&snapshot(&bot, &owner.name))
+                    .map(Arc::from)
+                    .ok()
+            })?;
+            let event = Event::default().event("state").data(state.as_ref());
             Some((Ok(event), (bot, token, changes, false, permit)))
         },
     )
@@ -1922,6 +1980,38 @@ async fn import_art(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_change_is_built_once_for_every_viewer_and_never_outlives_its_window() {
+        let snapshots = Snapshots::default();
+        let builds = std::sync::atomic::AtomicU32::new(0);
+        let state = |you: &str, version: u64| {
+            snapshots
+                .state(you, version, || {
+                    let nth = builds.fetch_add(1, Ordering::SeqCst);
+                    Some(Arc::from(format!("{you} {version} {nth}").as_str()))
+                })
+                .expect("a built state")
+        };
+        let first = state("anna", 1);
+        assert!(
+            Arc::ptr_eq(&first, &state("anna", 1)),
+            "one build per change"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state("another", 1).as_ref(),
+            "another 1 1",
+            "each viewer has a reply of their own"
+        );
+        assert_eq!(state("anna", 2).as_ref(), "anna 2 2", "a change rebuilds");
+        std::thread::sleep(SNAPSHOT_FOR + Duration::from_millis(20));
+        assert_eq!(
+            state("anna", 2).as_ref(),
+            "anna 2 3",
+            "a reply carries the playback position, so it ages out"
+        );
+    }
+
     #[tokio::test]
     async fn token_redirect_is_canonical_and_cannot_escape_the_origin() {
         for token in ["//evil.example", "/evil", "https://evil.example", "bad"] {
@@ -2334,6 +2424,7 @@ mod tests {
                 .unwrap(),
             adding: None,
             rating_revision: std::sync::atomic::AtomicU64::new(0),
+            snapshots: Snapshots::default(),
         });
         (directory, bot, token)
     }
