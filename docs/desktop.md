@@ -409,7 +409,8 @@ Manager, use `programs.nuschl.windowDecorations` ([install.md](install.md)).
 of `settings.json` it understands and reports each one it does not, so a file
 written by a newer version leaves the rest of your settings in place. Reading it
 also copies the file as it was to `settings.json.invalid` (or `.invalid.1`, …), so
-the values this version leaves out stay available. A switch Nuschl cannot read
+the values this version leaves out stay available, and a save writes them back for
+the version that wrote them. A switch Nuschl cannot read
 takes its fail-safe value: relay-only stays on, icon, update, typing and preview
 fetches stay off. A value the administrator sets in `managed.json` decides its own
 key. A `settings.json` or `servers.json` that is not JSON at all is renamed to

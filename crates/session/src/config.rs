@@ -767,12 +767,12 @@ fn copy_name(name: &str, n: usize) -> String {
     }
 }
 
-/// settings.json's values without the ones this build cannot read, and the
-/// dotted paths of those (issue #46). A newer build's field, or a hand-edited
-/// wrong type, costs that value alone; the caller reports the paths and applies
-/// the fail-safe value. `None`: the file costs more pruning than startup may
-/// spend, so it is set aside whole.
-fn readable(saved: Map<String, Value>) -> Option<(Map<String, Value>, Vec<String>)> {
+/// settings.json's values without the ones this build cannot read, and those
+/// with their dotted paths (issue #46). A newer build's field, or a hand-edited
+/// wrong type, costs that value alone; the caller reports the paths, applies the
+/// fail-safe value and keeps the values for a later save. `None`: the file costs
+/// more pruning than startup may spend, so it is set aside whole.
+fn readable(saved: Map<String, Value>) -> Option<Readable> {
     let mut prune = Prune {
         attempts: 0,
         dropped: Vec::new(),
@@ -781,13 +781,24 @@ fn readable(saved: Map<String, Value>) -> Option<(Map<String, Value>, Vec<String
     // A file with no readable value keeps its place in the folder and is
     // reported like any other.
     let kept = prune.object(&mut Vec::new(), saved)?;
-    prune.accepts(&[], &kept).then_some((kept, prune.dropped))
+    prune.accepts(&[], &kept).then_some(Readable {
+        kept,
+        unread: prune.dropped,
+    })
+}
+
+/// One settings.json as this build reads it: the values it understands, and
+/// the ones it does not with their paths.
+struct Readable {
+    kept: Map<String, Value>,
+    unread: Vec<(String, Value)>,
 }
 
 /// Prunes one settings.json by asking `ClientSettings` which values it reads.
 struct Prune {
     attempts: usize,
-    dropped: Vec<String>,
+    /// The values dropped, with their paths, so a save writes them back.
+    dropped: Vec<(String, Value)>,
     gave_up: bool,
 }
 
@@ -829,6 +840,7 @@ impl Prune {
             } else {
                 match value {
                     Value::Object(inner) => {
+                        let whole = inner.clone();
                         let before = self.dropped.len();
                         above.push(key.clone());
                         let pruned = self.object(above, inner);
@@ -839,18 +851,20 @@ impl Prune {
                                 // The subtree goes as one drop; its leaves are
                                 // part of that same value.
                                 self.dropped.truncate(before);
+                                self.dropped
+                                    .push((with_key(above, &key), Value::Object(whole)));
                                 None
                             }
                         }
                     }
-                    _ => None,
+                    unread => {
+                        self.dropped.push((with_key(above, &key), unread));
+                        None
+                    }
                 }
             };
-            match pruned {
-                Some(pruned) => {
-                    kept.insert(key, pruned);
-                }
-                None => self.dropped.push(with_key(above, &key)),
+            if let Some(pruned) = pruned {
+                kept.insert(key, pruned);
             }
         }
         self.accepts(above, &kept).then_some(kept)
@@ -882,6 +896,25 @@ fn decided(managed: &Map<String, Value>, path: &str) -> bool {
         }
     }
     false
+}
+
+/// settings.json's values that this build does not read, under the user's
+/// paths: what a save writes back, so a newer version's values outlive a run of
+/// this one. A value the administrator decides stays out: the file keeps only
+/// what the user chose.
+fn unread_values(
+    unreadable: &[(String, Value)],
+    managed: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut unread = Map::new();
+    for (path, value) in unreadable
+        .iter()
+        .filter(|(path, _)| !decided(managed, path))
+    {
+        let keys: Vec<String> = path.split('.').map(str::to_owned).collect();
+        insert_at(&mut unread, &keys, value.clone());
+    }
+    unread
 }
 
 /// The switches that reveal or fetch, and whose fail-safe value is not this
@@ -960,6 +993,38 @@ fn put(map: &mut Map<String, Value>, path: &[String], value: Option<Value>) {
             }
         }
         ([], _) => {}
+    }
+}
+
+/// Set the value at `path`, creating the objects above it.
+fn insert_at(map: &mut Map<String, Value>, path: &[String], value: Value) {
+    match path {
+        [] => {}
+        [key] => {
+            map.insert(key.clone(), value);
+        }
+        [key, rest @ ..] => {
+            let inner = map
+                .entry(key.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(inner) = inner {
+                insert_at(inner, rest, value);
+            }
+        }
+    }
+}
+
+/// `unread` back into `written` where it holds nothing, with the objects above
+/// a value this build writes none of: a value this build writes wins.
+fn restore(written: &mut Map<String, Value>, unread: &Map<String, Value>) {
+    for (key, value) in unread {
+        if let Some(existing) = written.get_mut(key) {
+            if let (Value::Object(existing), Value::Object(unread)) = (existing, value) {
+                restore(existing, unread);
+            }
+        } else {
+            written.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -1048,6 +1113,9 @@ pub struct Profile {
     system_managed: Option<PathBuf>,
     /// Files that could be neither read nor renamed: never written over.
     kept: Arc<Mutex<BTreeSet<&'static str>>>,
+    /// settings.json's values that this build does not read, under the user's
+    /// paths: a save writes them back for the version that wrote them.
+    unread: Arc<Mutex<Map<String, Value>>>,
     /// What [`Profile::open`] moved from earlier versions' places.
     migration: Arc<Migration>,
     /// What voice-quality.json held when last read or written. Saving other
@@ -1454,6 +1522,7 @@ impl Profile {
             layout,
             system_managed,
             kept: Default::default(),
+            unread: Default::default(),
             migration: Default::default(),
             voice_quality: Default::default(),
         };
@@ -1643,30 +1712,35 @@ impl Profile {
     /// that is not a JSON object, or that no amount of pruning makes readable,
     /// is set aside.
     pub fn load_settings(&self, managed: &Managed) -> io::Result<SettingsLoad> {
-        let (own, unreadable, kept) =
+        let (own, unreadable, unread, kept) =
             match read_bounded(&self.config_dir.join(SETTINGS_FILE), MAX_SETTINGS_FILE) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    (Map::new(), Vec::new(), Ok(None))
+                    (Map::new(), Vec::new(), Map::new(), Ok(None))
                 }
                 bytes => {
                     let bytes = bytes?;
                     let saved = serde_json::from_slice(&bytes)?;
-                    let (own, unreadable) = readable(saved).ok_or_else(|| {
+                    let Readable {
+                        kept: own,
+                        unread: unreadable,
+                    } = readable(saved).ok_or_else(|| {
                         io::Error::other(
                             "it holds more values this version cannot read than startup may prune",
                         )
                     })?;
+                    let unread = unread_values(&unreadable, &managed.settings);
                     // The user's values that this build drops stay available
                     // in a copy, so a later save writes over nothing lost. A
                     // value the administrator decides needs no copy.
                     let kept = unreadable
                         .iter()
-                        .any(|path| !decided(&managed.settings, path))
+                        .any(|(path, _)| !decided(&managed.settings, path))
                         .then(|| self.preserve(SETTINGS_FILE, &bytes))
                         .transpose();
-                    (own, unreadable, kept)
+                    (own, unreadable, unread, kept)
                 }
             };
+        *self.unread.lock().unwrap_or_else(PoisonError::into_inner) = unread;
         let (mut settings, managed_settings) = managed.settings_over(own);
         let mut problems = Vec::new();
         match kept {
@@ -1687,7 +1761,7 @@ impl Profile {
                 ));
             }
         }
-        for path in unreadable {
+        for (path, _) in unreadable {
             // The administrator's value for the same key decides it.
             if decided(&managed.settings, &path) {
                 continue;
@@ -1813,7 +1887,14 @@ impl Profile {
         settings: &ClientSettings,
         managed: &ManagedSettings,
     ) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(&managed.unmanaged(settings)?)?;
+        let mut written = managed.unmanaged(settings)?;
+        {
+            let unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Value::Object(written) = &mut written {
+                restore(written, &unread);
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&written)?;
         if bytes.len() as u64 > MAX_SETTINGS_FILE {
             return Err(io::Error::other("settings exceed 1 MiB"));
         }
@@ -3394,6 +3475,49 @@ mod tests {
         // Nothing is renamed: the values that were read are in use, and the
         // file as it was stays available as a copy.
         assert_eq!(read(&profile, "settings.json"), saved);
+        assert_eq!(read(&profile, "settings.json.invalid"), saved);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_save_writes_a_newer_versions_values_back() {
+        let (root, profile) = temporary_profile("newer-save");
+        let saved = r##"{"enter_sends": false, "future": {"thing": 1}, "appearance": {"theme": "dark", "accent": "#fff"}, "relay_only": "yes"}"##;
+        write(&profile, "settings.json", saved);
+        let mut loaded = profile.load();
+        assert_eq!(loaded.settings.appearance.theme, ThemeChoice::Dark);
+        assert!(loaded.settings.relay_only);
+        loaded.settings.enter_sends = true;
+        profile
+            .save_settings(&loaded.settings, &loaded.managed)
+            .unwrap();
+        let written: Value = serde_json::from_str(&read(&profile, "settings.json")).unwrap();
+        assert_eq!(written["enter_sends"], true, "the change is written");
+        assert_eq!(
+            written["future"]["thing"], 1,
+            "a value this build does not read stays for the version that wrote it"
+        );
+        assert_eq!(
+            written["appearance"]["accent"], "#fff",
+            "so does one inside a value this build reads"
+        );
+        assert_eq!(written["appearance"]["theme"], "dark");
+        assert_eq!(
+            written["relay_only"], true,
+            "a value this build writes wins over the one it does not read"
+        );
+        // The next start reads the same values and keeps its copy of the file
+        // as it was.
+        let again = profile.load();
+        assert_eq!(again.settings.appearance.theme, ThemeChoice::Dark);
+        assert!(
+            again
+                .problems
+                .iter()
+                .any(|problem| problem.contains("settings.json's future is")),
+            "{:?}",
+            again.problems
+        );
         assert_eq!(read(&profile, "settings.json.invalid"), saved);
         std::fs::remove_dir_all(root).unwrap();
     }
