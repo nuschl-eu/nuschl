@@ -855,6 +855,7 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Reply {
+    #[serde(deserialize_with = "text")]
     status: String,
     error: Option<ApiError>,
     search_result3: Option<SearchResult3>,
@@ -876,12 +877,13 @@ struct Reply {
 struct ApiError {
     #[serde(default)]
     code: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     message: String,
 }
 
 #[derive(Deserialize)]
 struct Extension {
+    #[serde(default, deserialize_with = "text")]
     name: String,
 }
 
@@ -899,6 +901,7 @@ struct TranscodeDecision {
     can_transcode: bool,
     #[serde(default)]
     transcode_reason: Vec<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     error_reason: Option<String>,
     transcode_params: Option<String>,
     source_stream: Option<StreamDetails>,
@@ -907,6 +910,7 @@ struct TranscodeDecision {
 
 #[derive(Deserialize)]
 struct StreamDetails {
+    #[serde(default, deserialize_with = "optional_text")]
     container: Option<String>,
 }
 
@@ -925,9 +929,11 @@ struct SearchResult3 {
 struct Song {
     #[serde(deserialize_with = "identifier")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_text")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     artist: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     album: Option<String>,
     #[serde(default, deserialize_with = "optional_identifier")]
     album_id: Option<String>,
@@ -935,10 +941,13 @@ struct Song {
     artist_id: Option<String>,
     duration: Option<u32>,
     track: Option<u32>,
+    #[serde(default, deserialize_with = "optional_text")]
     suffix: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     content_type: Option<String>,
     user_rating: Option<i64>,
     year: Option<u32>,
+    #[serde(default, deserialize_with = "optional_text")]
     genre: Option<String>,
     bit_rate: Option<u32>,
     disc_number: Option<u32>,
@@ -1013,8 +1022,11 @@ struct AlbumEntry {
     #[serde(deserialize_with = "identifier")]
     id: String,
     /// `name` in ID3 replies; older servers say `title`.
+    #[serde(default, deserialize_with = "optional_text")]
     name: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     artist: Option<String>,
     #[serde(default, deserialize_with = "optional_identifier")]
     artist_id: Option<String>,
@@ -1054,7 +1066,7 @@ struct AlbumWithSongs {
 struct ArtistEntry {
     #[serde(deserialize_with = "identifier")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_text")]
     name: Option<String>,
     album_count: Option<u32>,
     #[serde(default, deserialize_with = "optional_identifier")]
@@ -1081,7 +1093,7 @@ struct ArtistsIndex {
 
 #[derive(Deserialize)]
 struct IndexGroup {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "text")]
     name: String,
     #[serde(default)]
     artist: Vec<ArtistEntry>,
@@ -1112,10 +1124,11 @@ struct Playlists {
 struct PlaylistEntry {
     #[serde(deserialize_with = "identifier")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_text")]
     name: Option<String>,
     song_count: Option<u32>,
     duration: Option<u32>,
+    #[serde(default, deserialize_with = "optional_text")]
     owner: Option<String>,
     #[serde(default, deserialize_with = "optional_identifier")]
     cover_art: Option<String>,
@@ -1143,6 +1156,36 @@ struct PlaylistWithSongs {
     entry: Vec<Song>,
 }
 
+/// The longest name, title, album, genre or error a reply may set: the reply
+/// body is bounded at [`MAX_REPLY_BYTES`], so one field can hold all of it and
+/// reach the page, the queue file and the log.
+const MAX_TEXT_BYTES: usize = 512;
+/// The longest identifier a reply may set; ids become URLs, file names and
+/// saved keys.
+const MAX_ID_BYTES: usize = 256;
+
+/// `text` cut to `max` bytes, on a character boundary.
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// A text field, cut to [`MAX_TEXT_BYTES`].
+fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(cut(String::deserialize(deserializer)?, MAX_TEXT_BYTES))
+}
+
+/// An optional text field, cut to [`MAX_TEXT_BYTES`].
+fn optional_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.map(|text| cut(text, MAX_TEXT_BYTES)))
+}
+
 fn optional_identifier<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -1160,7 +1203,7 @@ fn identifier<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
         Number(u64),
     }
     Ok(match Id::deserialize(deserializer)? {
-        Id::Text(text) => text,
+        Id::Text(text) => cut(text, MAX_ID_BYTES),
         Id::Number(number) => number.to_string(),
     })
 }
@@ -1292,6 +1335,40 @@ pub(crate) mod tests {
         .song
         .unwrap()
         .track(0)
+    }
+
+    /// The reply body is bounded at 16 MiB, so one field can hold all of it:
+    /// each text field is cut to its own bound, on a character boundary, and
+    /// an id to a shorter one.
+    #[test]
+    fn long_reply_fields_are_cut_to_their_bounds() {
+        let long = "é".repeat(60_000);
+        let body = format!(
+            r#"{{"subsonic-response":{{"status":"ok","song":{{"id":"{long}","title":"{long}","artist":"{long}","genre":"{long}"}}}}}}"#
+        );
+        let song = parse_reply(body.as_bytes())
+            .expect("a reply")
+            .song
+            .expect("a song");
+        let title = song.title.expect("a title");
+        assert_eq!(title.len(), MAX_TEXT_BYTES);
+        assert!(
+            title.chars().all(|c| c == 'é'),
+            "cut on a character: {title:?}"
+        );
+        assert_eq!(song.artist.expect("an artist").len(), MAX_TEXT_BYTES);
+        assert_eq!(song.genre.expect("a genre").len(), MAX_TEXT_BYTES);
+        let id = song.id;
+        assert_eq!(id.len(), MAX_ID_BYTES);
+        assert!(id.chars().all(|c| c == 'é'), "cut on a character: {id:?}");
+        // What the server says when it refuses is bounded too.
+        let body = format!(
+            r#"{{"subsonic-response":{{"status":"failed","error":{{"code":10,"message":"{long}"}}}}}}"#
+        );
+        let Err(Error::Api { code, message }) = parse_reply(body.as_bytes()) else {
+            panic!("a failed reply");
+        };
+        assert_eq!((code, message.len()), (10, MAX_TEXT_BYTES));
     }
 
     #[test]
