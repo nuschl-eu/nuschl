@@ -245,8 +245,11 @@ The bot starts that worker only from its fixed place beside itself
 
 - Decode: one child for the current track of each active player. The parent streams
   bounded opaque chunks; the child returns exactly 20 ms of finite stereo PCM per
-  reply. The retained parent queue is 250 frames (5 seconds, 1,920,000 PCM bytes), plus at most
-  five 32 KiB pump/read/write buffers, one 64 KiB response and bounded pipe storage.
+  reply, as base64 of little-endian `f32` samples (10 KiB a frame, where a JSON
+  array of the same samples takes 20 KiB); the parent decodes a reply into a frame
+  of the right length with finite samples before it forwards it. The retained
+  parent queue is 250 frames (5 seconds, 1,920,000 PCM bytes), plus at most five
+  32 KiB pump/read/write buffers, one 64 KiB response and bounded pipe storage.
 - Encode: one lazy persistent child per player, one 20 ms request at a time.
   It uses Opus Audio, constrained VBR, and at most 992 encoded bytes per reply.
 - Duck: one lazy persistent child per Mumble connection, one packet at a time,
