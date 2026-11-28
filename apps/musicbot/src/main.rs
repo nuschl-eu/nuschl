@@ -63,6 +63,8 @@ pub struct Bot {
     pub changes: Changes,
     /// Ephemeral invalidation for live, backend-owned song ratings.
     pub rating_revision: AtomicU64,
+    /// The state JSON the web page's viewers receive, one build per change.
+    pub snapshots: web::Snapshots,
     /// Serializes checkpoints with the final shutdown save.
     pub persistence: Mutex<()>,
     /// Decoded covers in `covers/` below the state directory.
@@ -199,6 +201,7 @@ async fn run(arguments: Arguments) -> Result<(), String> {
         tokens,
         changes,
         rating_revision: AtomicU64::new(0),
+        snapshots: web::Snapshots::default(),
         persistence: Mutex::new(()),
         covers,
         adding,
