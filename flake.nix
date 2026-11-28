@@ -511,9 +511,12 @@
             testPreRun = ''
               export NUSCHL_PG="$(pwd)/postgres"
               # Runs before each test binary; the first one creates the server.
+              # UTF-8: a SQL_ASCII database (initdb's default with --no-locale)
+              # has no token for an accented or Chinese character, so the search
+              # tests would measure the encoding instead of the folding.
               fresh=
               if [ ! -d "$NUSCHL_PG" ]; then
-                initdb --auth=trust --no-locale --username=postgres \
+                initdb --auth=trust --no-locale --encoding=UTF8 --username=postgres \
                   --pgdata="$NUSCHL_PG" > initdb.log 2>&1
                 fresh=1
               fi
