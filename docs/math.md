@@ -247,7 +247,10 @@ none of which formulas need; the math font is 1.3 MB. The desktop binary does
 not grow: it links no Typst. (`cargo test --release -p nuschl-math-worker
 --test worker -- --ignored --nocapture cold_start` measures start-up and cost.)
 
-The worker starts on the first formula and stops after a minute without one.
+The worker starts on the first formula and stops after a minute without one. The
+desktop runs the `nuschl-math-worker` next to its own executable; when that file is not
+there, each formula shows its source with `nuschl-math-worker is missing`, and no
+program of that name is looked up on `PATH`.
 
 ## Setting
 
