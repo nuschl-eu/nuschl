@@ -8749,6 +8749,7 @@ mod plugin_data_tests {
             (1, nuschl_core::call::CARD_DATA_ID),
             (2, nuschl_core::integration::KIT_DATA_ID),
             (3, nuschl_core::integration::KIT_ACTION_DATA_ID),
+            (4, nuschl_core::integration::KIT_LINK_DATA_ID),
         ] {
             state
                 .command(send(request, vec![(2, 22)], data_id), &tx)

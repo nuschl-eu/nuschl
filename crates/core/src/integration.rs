@@ -5,7 +5,7 @@
 //!
 //! # Wire
 //!
-//! Both messages are versioned, length-bounded byte strings inside plugin
+//! The messages are versioned, length-bounded byte strings inside plugin
 //! data, so they fit a stock Murmur server's 1,000-byte limit:
 //!
 //! ```text
@@ -15,6 +15,7 @@
 //!   buttons:  tag 3, count u8, { id u8, icon u8, flags u8, len u8, label }
 //!   volume:   tag 4, no body (the client draws its own per-user volume)
 //! action:  version u8 = 1, surface varint, revision varint, control u8, key varint
+//! link:   key u32 (big endian), UTF-8 URL
 //! ```
 //!
 //! A surface is a full snapshot: the bot owns its state and clients replace
@@ -31,7 +32,7 @@ pub const KIT_DATA_ID: &str = "nuschl/kit/1";
 pub const KIT_ACTION_DATA_ID: &str = "nuschl/kit-action/1";
 /// Plugin data ID of a page link (the bot's direction, to one session).
 /// Reserved by Nuschl. Only a sender whose card the user pressed may send one.
-pub const KIT_LINK_DATA_ID: &str = "nuschl/kit-link/1";
+pub const KIT_LINK_DATA_ID: &str = "nuschl/kit-link/2";
 /// The longest page link a bot may hand a client to open.
 pub const MAX_LINK: usize = 512;
 
@@ -190,6 +191,19 @@ pub fn link(url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A page reply echoes the key of the press that requested it.
+pub fn encode_link(key: u32, url: &str) -> Result<Vec<u8>, &'static str> {
+    link(url)?;
+    Ok([&key.to_be_bytes()[..], url.as_bytes()].concat())
+}
+
+pub fn decode_link(data: &[u8]) -> Result<(u32, &str), &'static str> {
+    let (key, bytes) = data.split_first_chunk::<4>().ok_or("link key")?;
+    let url = std::str::from_utf8(bytes).map_err(|_| "link utf-8")?;
+    link(url)?;
+    Ok((u32::from_be_bytes(*key), url))
+}
+
 /// A press: the surface and revision it was drawn from, the control, and a
 /// key the bot may use to treat retries as one action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +357,14 @@ impl Surface {
             id,
             revision,
             nodes,
+        })
+    }
+
+    /// Control IDs are unique across all button rows of a surface.
+    pub fn button(&self, id: u8) -> Option<&Button> {
+        self.nodes.iter().find_map(|node| match node {
+            Node::Buttons(buttons) => buttons.iter().find(|button| button.id == id),
+            _ => None,
         })
     }
 
@@ -631,6 +653,20 @@ mod tests {
             nodes: vec![Node::Buttons(vec![button; MAX_BUTTONS + 1])],
         };
         assert!(too_many.encode().is_err());
+    }
+
+    #[test]
+    fn page_replies_echo_the_press_key_and_bound_the_url() {
+        let url = "https://music.example.org/";
+        let data = encode_link(0x01234567, url).unwrap();
+        assert_eq!(&data[..4], &[1, 35, 69, 103]);
+        assert_eq!(decode_link(&data), Ok((0x01234567, url)));
+        assert!(decode_link(&data[..3]).is_err());
+        assert!(decode_link(&[0, 0, 0, 0, 0xff]).is_err());
+        assert!(encode_link(0, "file:///test").is_err());
+        let mut long = data;
+        long.resize(MAX_LINK + 5, b'x');
+        assert!(decode_link(&long).is_err());
     }
 
     #[test]

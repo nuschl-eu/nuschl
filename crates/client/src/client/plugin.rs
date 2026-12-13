@@ -103,7 +103,7 @@ impl PluginDataEvent {
 }
 
 /// Kit presses whose admission has not arrived; a press is one small frame.
-const MAX_KIT_REQUESTS: usize = 64;
+pub(super) const MAX_KIT_REQUESTS: usize = 64;
 
 #[derive(Default)]
 pub(super) struct PluginQueue {
@@ -302,8 +302,13 @@ impl Client {
                     data,
                 });
             }
-            ServerEvent::PluginDataAdmission { request, .. }
-                if self.plugin_data.kit_admission(request) => {}
+            ServerEvent::PluginDataAdmission { request, result }
+                if self.plugin_data.kit_admission(request) =>
+            {
+                if result.is_err() {
+                    self.servers[index].cancel_page(request);
+                }
+            }
             ServerEvent::PluginDataAdmission { request, result } => {
                 self.plugin_data.push(PluginDataEvent::Admission {
                     server: id,
@@ -961,13 +966,22 @@ mod tests {
     }
 
     fn shown(id: u32, revision: u64, text: &str) -> nuschl_core::integration::Surface {
-        nuschl_core::integration::Surface {
+        use nuschl_core::integration::{Button, Icon, Node, Style, Surface};
+        Surface {
             id,
             revision,
-            nodes: vec![nuschl_core::integration::Node::Text {
-                style: nuschl_core::integration::Style::Title,
-                text: text.into(),
-            }],
+            nodes: vec![
+                Node::Text {
+                    style: Style::Title,
+                    text: text.into(),
+                },
+                Node::Buttons(vec![Button {
+                    id: 4,
+                    icon: Icon::Play,
+                    label: "Play".into(),
+                    enabled: true,
+                }]),
+            ],
         }
     }
 
@@ -987,11 +1001,11 @@ mod tests {
         )
     }
 
-    fn kit_link(sender: u32, instance: u64, url: &str) -> ServerEvent {
+    fn kit_link(sender: u32, instance: u64, key: u32, url: &str) -> ServerEvent {
         ServerEvent::PluginData(ReceivedPluginData {
             payload: Payload::new(
                 nuschl_core::integration::KIT_LINK_DATA_ID.into(),
-                url.as_bytes().to_vec(),
+                [&key.to_be_bytes()[..], url.as_bytes()].concat(),
             )
             .unwrap(),
             ..match data(sender, instance, b"") {
@@ -1029,16 +1043,105 @@ mod tests {
         client.handle(input(
             &client,
             0,
-            kit_link(2, 22, "https://music.example.org/u/7a/"),
+            kit_link(2, 22, 0, "https://music.example.org/u/7a/"),
         ));
         assert_eq!(opened(&mut client), ["https://music.example.org/u/7a/"]);
         // One press opens one page: the answer is not reusable.
         client.handle(input(
             &client,
             0,
-            kit_link(2, 22, "https://music.example.org/u/7a/"),
+            kit_link(2, 22, 0, "https://music.example.org/u/7a/"),
         ));
         assert!(opened(&mut client).is_empty());
+    }
+
+    #[test]
+    fn concurrent_page_replies_match_presence_and_key_in_any_order() {
+        let (mut client, _) = connected();
+        for (sender, instance) in [(2, 22), (3, 33)] {
+            client.handle(input(
+                &client,
+                0,
+                kit_buttons(sender, instance, vec![web_button()]),
+            ));
+            client.press_surface(0, sender, instance, 1, 1, 3).unwrap();
+        }
+        client.press_surface(0, 2, 22, 1, 1, 3).unwrap();
+        for (sender, instance, key) in [(2, 22, 1), (2, 22, 2), (2, 22, 2), (3, 33, 1), (2, 22, 0)]
+        {
+            let url = format!("https://example.org/{sender}/{key}");
+            client.handle(input(&client, 0, kit_link(sender, instance, key, &url)));
+        }
+        assert_eq!(
+            opened(&mut client),
+            [
+                "https://example.org/2/2",
+                "https://example.org/3/1",
+                "https://example.org/2/0",
+            ]
+        );
+    }
+
+    #[test]
+    fn refused_expired_and_departed_page_requests_are_discarded() {
+        let (mut client, recorder) = connected();
+        client.handle(input(&client, 0, kit_buttons(2, 22, vec![web_button()])));
+        let reply = |key| kit_link(2, 22, key, "https://example.org/");
+        client.press_surface(0, 2, 22, 1, 1, 3).unwrap();
+        let Request::PluginData { request, .. } = recorder.sent.lock().unwrap().pop().unwrap().2
+        else {
+            panic!("expected a page request");
+        };
+        client.handle(input(
+            &client,
+            0,
+            ServerEvent::PluginDataAdmission {
+                request,
+                result: Err(Refusal::ServerTooOld),
+            },
+        ));
+        client.handle(input(&client, 0, reply(0)));
+        client.press_surface(0, 2, 22, 1, 1, 3).unwrap();
+        client.set_time(30_001);
+        client.handle(input(&client, 0, reply(1)));
+        client.press_surface(0, 2, 22, 1, 1, 3).unwrap();
+        client.handle(input(&client, 0, ServerEvent::UserRemoved(2)));
+        client.handle(input(&client, 0, reply(2)));
+        assert!(opened(&mut client).is_empty());
+    }
+
+    #[test]
+    fn withdrawals_keep_the_newest_revision_per_presence() {
+        let (mut client, _) = connected();
+        let withdrawn = nuschl_core::integration::Surface {
+            id: 1,
+            revision: 3,
+            nodes: Vec::new(),
+        };
+        for instance in [22, 23] {
+            client.handle(input(&client, 0, ServerEvent::User(user(2, instance))));
+            if instance == 22 {
+                client.handle(input(
+                    &client,
+                    0,
+                    surface(2, instance, &shown(1, 2, "Song")),
+                ));
+            }
+            client.handle(input(&client, 0, surface(2, instance, &withdrawn)));
+            for revision in [2, 3] {
+                client.handle(input(
+                    &client,
+                    0,
+                    surface(2, instance, &shown(1, revision, "Old")),
+                ));
+                assert!(client.surfaces(0).is_empty());
+            }
+            client.handle(input(&client, 0, surface(2, instance, &shown(1, 4, "New"))));
+            assert_eq!(client.surfaces(0)[0].surface.revision, 4);
+        }
+        client.handle(input(&client, 0, ServerEvent::User(user(2, 24))));
+        client.handle(input(&client, 0, surface(2, 24, &shown(1, 1, "Fresh"))));
+        assert_eq!(client.surfaces(0)[0].surface.revision, 1);
     }
 
     #[test]
@@ -1049,7 +1152,7 @@ mod tests {
         client.handle(input(
             &client,
             0,
-            kit_link(2, 22, "https://music.example.org/u/7a/"),
+            kit_link(2, 22, 0, "https://music.example.org/u/7a/"),
         ));
         assert!(opened(&mut client).is_empty());
         // Another presence of the same server.
@@ -1058,9 +1161,24 @@ mod tests {
         client.handle(input(
             &client,
             0,
-            kit_link(3, 33, "https://music.example.org/u/7a/"),
+            kit_link(3, 33, 0, "https://music.example.org/u/7a/"),
         ));
         assert!(opened(&mut client).is_empty());
+    }
+
+    #[test]
+    fn only_enabled_remote_controls_send_actions() {
+        let (mut client, recorder) = connected();
+        let mut disabled = web_button();
+        disabled.enabled = false;
+        let mut local = web_button();
+        local.id = 4;
+        local.icon = nuschl_core::integration::Icon::Headphones;
+        client.handle(input(&client, 0, kit_buttons(2, 22, vec![disabled, local])));
+        for id in [3, 4, 5] {
+            assert!(client.press_surface(0, 2, 22, 1, 1, id).is_err());
+        }
+        assert!(recorder.sent.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1074,7 +1192,7 @@ mod tests {
         client.handle(input(
             &client,
             0,
-            kit_link(2, 22, "https://music.example.org/u/7a/"),
+            kit_link(2, 22, 0, "https://music.example.org/u/7a/"),
         ));
         assert!(opened(&mut client).is_empty());
     }
@@ -1083,14 +1201,14 @@ mod tests {
     fn a_link_that_is_not_a_web_page_opens_nothing() {
         let (mut client, _) = connected();
         client.handle(input(&client, 0, kit_buttons(2, 22, vec![web_button()])));
-        for url in [
+        for (key, url) in (0..).zip([
             "javascript:alert(1)",
             "mumble://example.org/Lobby",
             "file:///etc/passwd",
             "https://example.org/a b",
-        ] {
+        ]) {
             client.press_surface(0, 2, 22, 1, 1, 3).unwrap();
-            client.handle(input(&client, 0, kit_link(2, 22, url)));
+            client.handle(input(&client, 0, kit_link(2, 22, key, url)));
             assert!(opened(&mut client).is_empty(), "{url}");
         }
     }
@@ -1108,7 +1226,7 @@ mod tests {
         client.handle(input(&client, 0, surface(2, 22, &shown(1, 2, "Two"))));
         assert_eq!(client.surfaces(0)[0].surface.revision, 2);
         // A press names the revision on screen; a stale one is refused.
-        client.press_surface(0, 2, 22, 1, 2, 7).unwrap();
+        client.press_surface(0, 2, 22, 1, 2, 4).unwrap();
         client.settle();
         let actions: Vec<_> = recorder
             .sent
@@ -1133,9 +1251,9 @@ mod tests {
                 actions[0].1.revision,
                 actions[0].1.control
             ),
-            (1, 2, 7)
+            (1, 2, 4)
         );
-        assert!(client.press_surface(0, 2, 22, 1, 1, 7).is_err());
+        assert!(client.press_surface(0, 2, 22, 1, 1, 4).is_err());
         // A new presence owns no revision of its predecessor's card.
         client.handle(input(&client, 0, ServerEvent::User(user(2, 23))));
         assert!(client.surfaces(0).is_empty());

@@ -141,50 +141,22 @@ impl View {
             .map(|user| user.channel)
     }
 
-    /// The presences that hear this connection's channel now.
-    pub(crate) fn listener_sessions(&self) -> Vec<(u32, u64)> {
-        let Some(channel) = self.own_channel() else {
-            return Vec::new();
-        };
+    /// Every connected listener hears the room once, including subscriptions.
+    fn listener_sessions(&self) -> impl Iterator<Item = (u32, u64)> {
+        let channel = self.own_channel();
         self.users
             .values()
-            .filter(|user| {
+            .filter(move |user| {
                 Some(user.session) != self.own
-                    && (user.channel == channel || user.listening.contains(&channel))
+                    && channel.is_some_and(|id| user.channel == id || user.listening.contains(&id))
                     && !user.deafened
                     && !user.self_deafened
             })
             .map(|user| (user.session, user.instance))
-            .collect()
-    }
-
-    /// Whether `session`/`instance` is a listener of this connection now.
-    fn is_listener(&self, session: u32, instance: u64) -> bool {
-        let Some(channel) = self.own_channel() else {
-            return false;
-        };
-        self.users.get(&session).is_some_and(|user| {
-            user.instance == instance
-                && Some(user.session) != self.own
-                && (user.channel == channel || user.listening.contains(&channel))
-                && !user.deafened
-                && !user.self_deafened
-        })
     }
 
     fn listeners(&self) -> usize {
-        let Some(channel) = self.own_channel() else {
-            return 0;
-        };
-        self.users
-            .values()
-            .filter(|user| {
-                Some(user.session) != self.own
-                    && (user.channel == channel || user.listening.contains(&channel))
-                    && !user.deafened
-                    && !user.self_deafened
-            })
-            .count()
+        self.listener_sessions().count()
     }
 
     /// The channel at `path` below the root (the channel without a parent).
@@ -299,7 +271,7 @@ async fn session(bot: &Arc<Bot>, index: usize, detector: &mut impl Detector) -> 
     let result = async {
     loop {
         let wanted = (view.own.is_some()
-            && view.listeners() > 0
+            && view.listener_sessions().next().is_some()
             && bitrate_for_bandwidth(bot.config.audio.bitrate, view.max_bandwidth) > 0)
             .then(|| *attached.borrow());
         if subscription.as_ref().map(|s| s.player) != wanted {
@@ -358,32 +330,33 @@ async fn session(bot: &Arc<Bot>, index: usize, detector: &mut impl Detector) -> 
                     detector.forget(*session).await.map_err(unavailable)?;
                 }
                 let previous_bandwidth = view.max_bandwidth;
-                let player = *attached.borrow();
-                handle(bot, index, player, &commands, &mut view, &mut cards, event);
+                handle(bot, index, &commands, &mut view, &mut cards, event);
                 if view.max_bandwidth != previous_bandwidth
                     && let Some(subscription) = &subscription
                 {
                     bot.players[subscription.player].update_bandwidth(index, view.max_bandwidth);
                 }
                 publish(bot, index, &view, detector);
-                cards.sync(&bot.players[player], &view, &commands);
             }
             changed = attached.changed() => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                cards.sync(&bot.players[*attached.borrow()], &view, &commands);
             }
-            _ = changes.changed() => {
-                cards.sync(&bot.players[*attached.borrow()], &view, &commands);
-            }
-            packet = next_packet(&mut subscription) => match packet {
-                Ok(packet) => voice(&commands, &mut sequence, packet.opus.clone(), packet.end),
-                // A slow connection drops what it could not send in time.
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => subscription = None,
+            _ = changes.changed() => {}
+            _ = cards.retry_due() => {}
+            packet = next_packet(&mut subscription) => {
+                match packet {
+                    Ok(packet) => voice(&commands, &mut sequence, packet.opus.clone(), packet.end),
+                    // A slow connection skips ahead to live audio.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => subscription = None,
+                }
+                continue;
             },
         }
+        let player = *attached.borrow();
+        cards.sync(player, &bot.players[player], view.listener_sessions(), &commands);
     }
     }.await;
     if !completed {
@@ -471,34 +444,19 @@ async fn next_packet(
 
 /// Answers a card's web control with the user's own page link, in one message to
 /// that session: the link carries a token minted for them.
-fn web_link(
-    bot: &Arc<Bot>,
-    index: usize,
-    commands: &mpsc::Sender<Command>,
-    view: &View,
-    cards: &mut crate::integration::Cards,
-    session: u32,
-    instance: u64,
-) {
-    let Some(user) = view
-        .users
-        .get(&session)
-        .filter(|user| user.instance == instance)
-    else {
+fn web_link(bot: &Bot, index: usize, commands: &mpsc::Sender<Command>, user: &User, key: u32) {
+    let Some(link) = page_link(bot, index, user, false) else {
         return;
     };
-    let Some(link) = page_link(bot, index, owner(bot, index, user), false) else {
+    let Ok(data) = nuschl_core::integration::encode_link(key, &link) else {
         return;
     };
-    let Ok(payload) = Payload::new(
-        nuschl_core::integration::KIT_LINK_DATA_ID.to_owned(),
-        link.into_bytes(),
-    ) else {
+    let Ok(payload) = Payload::new(nuschl_core::integration::KIT_LINK_DATA_ID.into(), data) else {
         return;
     };
     let _ = commands.try_send(Command::PluginData {
-        request: cards.link_request(),
-        receivers: vec![(session, instance)],
+        request: 0,
+        receivers: vec![(user.session, user.instance)],
         payload,
     });
 }
@@ -521,7 +479,6 @@ fn voice(commands: &mpsc::Sender<Command>, sequence: &mut u64, opus: Vec<u8>, en
 fn handle(
     bot: &Arc<Bot>,
     index: usize,
-    player: usize,
     commands: &mpsc::Sender<Command>,
     view: &mut View,
     cards: &mut crate::integration::Cards,
@@ -609,23 +566,22 @@ fn handle(
             let Ok(action) = nuschl_core::integration::Action::decode(data.payload.data()) else {
                 return;
             };
-            if !view.is_listener(data.sender, data.sender_instance) {
-                return;
-            }
-            match cards.press(&bot.players[player], action) {
-                Some(crate::integration::Pressed::Web) => web_link(
-                    bot,
-                    index,
-                    commands,
-                    view,
-                    cards,
-                    data.sender,
-                    data.sender_instance,
-                ),
-                Some(crate::integration::Pressed::Applied) | None => {}
+            let sender = (data.sender, data.sender_instance);
+            let pressed = {
+                let player = bot.connections[index].player.borrow();
+                cards.press(*player, &bot.players[*player], sender, action)
+            };
+            if let Some(crate::integration::Pressed::Web) = pressed
+                && let Some(user) = view.users.get(&data.sender)
+                && user.instance == data.sender_instance
+            {
+                web_link(bot, index, commands, user, action.key);
             }
         }
-        SessionEvent::PluginDataAdmission { result: Err(_), .. } => cards.retry(),
+        SessionEvent::PluginDataAdmission {
+            request,
+            result: Err(reason),
+        } => cards.refused(request, reason),
         SessionEvent::Text(text) if !text.outgoing => answer(bot, index, commands, text),
         SessionEvent::PermissionDenied(reason) => {
             // Typically: the bot may not enter its channel, or not speak there.
@@ -637,11 +593,12 @@ fn handle(
     }
 }
 
-/// The page link of `owner`, minted or reused; `renew` replaces it.
-fn page_link(bot: &Arc<Bot>, index: usize, owner: Owner, renew: bool) -> Option<String> {
+/// Both the card and the chat command use the same personal link.
+fn page_link(bot: &Bot, index: usize, user: &User, renew: bool) -> Option<String> {
     let owner = Owner {
         server: bot.connections[index].server.clone(),
-        ..owner
+        name: user.name.clone(),
+        certificate: user.certificate_hash.clone(),
     };
     match bot.tokens.issue(owner, renew) {
         Ok(token) => Some(format!(
@@ -655,15 +612,6 @@ fn page_link(bot: &Arc<Bot>, index: usize, owner: Owner, renew: bool) -> Option<
     }
 }
 
-/// The owner of a user's connection, as the link store names it.
-fn owner(bot: &Arc<Bot>, index: usize, user: &User) -> Owner {
-    Owner {
-        server: bot.connections[index].server.clone(),
-        name: user.name.clone(),
-        certificate: user.certificate_hash.clone(),
-    }
-}
-
 /// `!web` sends the user their link privately; `!web new` replaces it.
 fn answer(bot: &Arc<Bot>, index: usize, commands: &mpsc::Sender<Command>, text: IncomingText) {
     let words = nuschl_legacy_html::html_text(&text.body, ' ');
@@ -673,12 +621,7 @@ fn answer(bot: &Arc<Bot>, index: usize, commands: &mpsc::Sender<Command>, text: 
     }
     let renew = words.next() == Some("new");
     let Some(peer) = text.peer else { return };
-    let owner = Owner {
-        server: bot.connections[index].server.clone(),
-        name: peer.name.clone(),
-        certificate: peer.certificate_hash.clone(),
-    };
-    let body = match page_link(bot, index, owner, renew) {
+    let body = match page_link(bot, index, &peer, renew) {
         Some(link) => {
             if peer.certificate_hash.is_some() {
                 format!(
@@ -958,6 +901,29 @@ certificate_sha256 = "{pin}"
                 pseudonyms: crate::import::Pseudonyms::load(directory).unwrap(),
                 config,
             })
+        }
+
+        #[test]
+        fn the_page_reply_echoes_the_press_key_to_one_listener() {
+            use nuschl_core::integration::{KIT_LINK_DATA_ID, decode_link};
+            let directory = tempfile::tempdir().unwrap();
+            let bot = bot(directory.path(), 64738, &"a".repeat(64));
+            let (commands, mut queue) = mpsc::channel(1);
+            let mut listener = user(2, 5);
+            listener.instance = 22;
+            listener.name = "Listener".into();
+            web_link(&bot, 0, &commands, &listener, 37);
+            let Command::PluginData {
+                receivers, payload, ..
+            } = queue.try_recv().unwrap()
+            else {
+                panic!("expected a private page reply");
+            };
+            assert_eq!(receivers, [(2, 22)]);
+            assert_eq!(payload.data_id(), KIT_LINK_DATA_ID);
+            let (key, url) = decode_link(payload.data()).unwrap();
+            assert_eq!(key, 37);
+            assert!(url.starts_with("http://127.0.0.1:8474/u/"));
         }
 
         /// Fails every heard packet as told; counts what it was asked.

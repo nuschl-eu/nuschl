@@ -13,36 +13,33 @@ the music bot is the first producer. The wire types live in
 `tests/integration_screenshots.py --dismiss --stack` produced these against a
 loopback `nuschld`, in a private headless GNOME Shell:
 
-![The player card above the voice status: the artwork tile, title, subtitle, state, the interpolated bar, the transport buttons and the volume slider](images/integrations-player-card.png)
+![The player card above the voice status: the artwork tile, title, subtitle, state, the interpolated bar, the transport buttons and the volume slider](https://github.com/user-attachments/assets/35aec728-2a6f-4043-8955-2ae546eae31c)
 
 The picker in the voice card's heading names itself, lists one row per card and
 stays open while they are toggled; a hidden card takes no room:
 
-![The integrations picker open above the voice card's heading, one row per card, checked while shown](images/integrations-picker.png)
+![The integrations picker open above the voice card's heading, one row per card, checked while shown](https://github.com/user-attachments/assets/1bb62c02-e765-43bb-9ab1-cfea32bd8b9f)
 
 Two bots, a card each, and the channel list gives up the height they take:
 
-![Two cards above the voice status with the channel list scrolled](images/integrations-two-cards.png)
+![Two cards above the voice status with the channel list scrolled](https://github.com/user-attachments/assets/c71655fa-17c2-4639-a1f5-ae1cab07254a)
 
 The bot moved out of the user's channel: the card stays, its listen control
 turns off, and one press listens into the bot's channel. The channel tree then
 shows the same user under both channels, which is what a stock Mumble client
 draws too:
 
-![The card with the bot in another channel, its listen control off, then on with the user listed under both channels](images/integrations-listen.png)
+![The card with the bot in another channel, its listen control off, then on with the user listed under both channels](https://github.com/user-attachments/assets/cc771318-255a-498c-891e-ebbedf1e7b3e)
 
 ## Model
 
-A bot publishes a **surface**: a full snapshot of a closed set of nodes, with a
-strictly increasing revision. The client keeps the newest revision per sender
-and surface, draws the nodes in order, and drops the card when its sender's
-presence goes. Nothing is executed, fetched or styled by the sender; icons come
-from the client's own set.
+A bot publishes a **surface**, a complete snapshot of the card with a
+strictly increasing revision. The bot chooses the nodes and their order.
+Each client draws them with its own layout, widgets and icons. Text is plain
+UTF-8 in one of three styles.
 
-A surface is a full snapshot: the sender describes content and order, and each
-client chooses the exact layout. Text is plain UTF-8 in one of three styles.
-Unknown node kinds, flags, styles and icons are refused whole, and a malformed
-snapshot leaves the previous card in place.
+The client accepts a snapshot only when all its nodes, flags, styles and
+icons are valid. A malformed snapshot leaves the previous card in place.
 
 ## Transport
 
@@ -53,44 +50,38 @@ For this slice a surface travels as Mumble plugin data, which stock Murmur and
 | --- | --- | --- |
 | bot → client | `nuschl/kit/1` | 960 bytes |
 | client → bot | `nuschl/kit-action/1` | 32 bytes |
-| bot → one client | `nuschl/kit-link/1` | 512 bytes |
+| bot → one client | `nuschl/kit-link/2` | 516 bytes |
 
-Both IDs are in the reserved `nuschl/` namespace and never reach the generic
-plugin-data API: the session lets exactly the three UI IDs through in each
-direction and drops every other reserved ID, and the client reads `nuschl/kit/1`
-into its surface store. `nuschld` relays them with the same checks as any plugin
-data; an end-to-end server forwards none of it and carries surfaces as MLS
-application messages instead (under Retention).
+The session reserves these three IDs and the call-card ID for the built-in
+UI. The client stores snapshots from `nuschl/kit/1`. The server applies its
+usual plugin-data checks. The [retention proposal](#retention-proposed-not-in-this-slice)
+describes a possible MLS transport for end-to-end servers.
 
-The bot chooses its audience. The music bot sends to the presences in its
-channel and to those listening to it, in as many messages as the session's
-128-receiver bound needs, and answers a newcomer with the current revision. Other integrations may push, pull or
-answer commands; the kit leaves the choice to them.
+The music bot sends to people in its channel and to people listening to it.
+Each message names up to 128 receivers. A rate limit delays the affected
+receivers until the session's retry deadline. A permanent refusal stops card
+delivery for that connection.
 
-What a listed session receives differs by server. Murmur forwards plugin data to
-every connected, authenticated session, whatever its channel, permissions or
-relation to the sender (`crates/protocol/src/plugin.rs` records its rules).
-`nuschld` delivers a surface between sessions that see each other
-(`apps/server/src/handlers.rs`), which is what keeps a hidden channel's occupants
-hidden (`docs/server.md`). Both rules answer who sees, so a moderator who sees a
-hidden channel receives its bot's card without hearing that bot.
+Each bot chooses its recipients. Murmur forwards plugin data to the listed
+connected, authenticated sessions (`crates/protocol/src/plugin.rs`).
+`nuschld` also requires the sender and recipient to see each other
+(`apps/server/src/handlers.rs`, [channel visibility](server.md)).
 
 ## State and updates
 
-The bot owns the card's state. `nuschld` forwards surfaces and stores no
-content; a client keeps the newest revision it received and replaces it
-wholesale.
+The bot owns the card's state. `nuschld` relays snapshots. Each client
+keeps the newest revision per sender presence and surface ID.
 
-- A newer revision replaces an older one for the same `(sender, surface id)`.
-- A sender's new presence starts from no revision; the old card goes.
-- An empty surface withdraws the card, and only one newer than the revision the
-  sender published: a late or duplicated withdrawal leaves the card up.
-- A connection ending clears its cards.
-- At most 64 surfaces are kept per server; the oldest announcement goes first.
+- A sender's departure clears its cards. A new presence starts a fresh
+  revision sequence.
+- An empty surface withdraws the card. The client remembers the latest 64
+  withdrawals per server so that older snapshots stay withdrawn.
+- A connection ending clears its cards, withdrawals and pending page requests.
+- The client keeps up to 64 visible or dismissed cards per server in arrival order.
 
-The bot sends a new revision when the song, pause state, buffering state or
-listener count changes, and to a listener who just arrived. The playing
-position alone never sends anything.
+The bot sends a new revision when the attached player, song, DJ mode, pause
+state, buffering state or audience changes. Each client advances the
+progress bar locally.
 
 ## Progress
 
@@ -105,19 +96,16 @@ goes over the network for it.
 
 ## Actions
 
-A press names the sender that drew the card, the surface, the revision it was
-drawn from, the control id and an idempotency key. Two bots may publish the same
-surface id, so the sender is part of the identity the client matches, and the bot
-drops a repeat of the last key it applied.
+A press goes to the presence that published the displayed revision.
 
 ```text
 Action { surface, revision, control, key }
 ```
 
-The bot refuses a press for another revision, a repeat of the press it applied
-last, a presence that is not a listener, or an unknown control. The client
-refuses to send a press for a surface it no longer holds. The music bot's controls are `1` (play/pause) and
-`2` (next); a new revision follows the state change.
+The music bot tracks the last applied key for each listener on the current
+revision. It checks the attached player and song again when applying a
+control. Play/Pause controls the room mix. Next skips a queue entry and is
+disabled in DJ mode.
 
 ## Drawing
 
@@ -179,18 +167,18 @@ clients, and the client ducks a bot that does its own ducking as well.
 
 ## Pages
 
-A bot may publish a control with the `web` icon for its own page. The press
-reaches the bot, because the page carries a token minted for this user and only
-the bot can mint it; the bot answers with one `nuschl/kit-link/1` message to that
-session, and the client opens it. `nuschl_core::integration::link` bounds what
-may arrive: one line, at most 512 bytes, and `http` or `https` (`crate::allowed_link`'s
-scheme rules). The client opens a link only when it pressed a `web` control of
-that sender's live card within the last 30 seconds, and only once per press, so a
-bot cannot open a browser on its own. A control with another icon never asks for
-a link.
+A control with the `web` icon sits at the right of the transport row.
+The bot answers a press with a private `nuschl/kit-link/2` message to the
+requesting session. The first four bytes are the action key in big-endian
+order. The remaining bytes hold a single-line HTTP or HTTPS URL in UTF-8
+(up to 512 bytes).
 
-The control sits at the right of the card's transport row, which the card
-already draws: it adds no height.
+The client matches each reply to the connection, sender presence and press
+key. It opens each requested page once, within 30 seconds. Up to 64 requests
+can be pending per server, and replies may arrive in any order.
+
+Update the bot and client together for Web. Both need version 2 of the
+link message to match replies to presses. Cards and actions use version 1.
 
 ## Nodes and bounds
 
@@ -215,21 +203,12 @@ limit.
 
 The card shows the current track's title, artist (or album), a line with
 `Playing`, `Paused` or `Buffering…` and the listener count, the progress
-baseline and two buttons. It is published from the bot's Mumble session to the
-people who can hear that session:
+baseline and four controls. An empty surface withdraws the card when
+playback ends.
 
-- a track, pause, buffering or listener-count change sends a new revision;
-- a new listener receives the current revision;
-- nothing plays: an empty surface withdraws the card;
-- a press is applied to the player, and the resulting state change publishes the
-  next revision.
-
-The bot accepts plugin data on its connection and reads only
-`nuschl/kit-action/1`. It does not read messages for the card, and the card
-carries no message content. Its controls are `1` (play/pause), `2` (next) and
-`3` (the page): the button and the `!web` message share one minting path, so both
-hand out the same link and `!web new` replaces it for the button too. The command
-becomes `/web` when the bot's commands move to the slash form.
+The client handles Listen locally. The bot reads `nuschl/kit-action/1` for
+Play/Pause (1), Next (2) and Web (3). The Web button and the `!web` command
+share the same personal link. The `!web new` command replaces it for both.
 
 ## Retention (proposed, not in this slice)
 
@@ -303,17 +282,12 @@ it with larger budgets. The music bot needs none of that to work.
 - `nuschl-core`: round trip, size, malformed input, text and button bounds,
   ids unique across a surface's button nodes, and varints that are only the
   shortest encoding of their value.
-- `nuschl-client`: revision ordering, presence changes, a withdrawal only from a
-  newer revision, a press to the exact sender that drew the card, the
-  stale-revision refusal, a kit press's admission staying out of the generic
-  plugin-data queue, a page opening only after the press that asked for it, and
-  a link that is not a web page opening nothing.
-- `nuschl-session`: the three UI IDs are the only reserved data that reaches the
-  client, in both directions.
-- `nuschl-musicbot`: the existing suite, including the merged DJ, queue and
-  playlist work, plus the card's text sanitising, one action per key, the page
-  control answering as its own press kind, and a listener list that spans more
-  than one message.
+- `nuschl-client` covers revision ordering, withdrawals, presence changes,
+  press routing, admission and concurrent page requests.
+- `nuschl-session` checks the call-card and three kit IDs in both directions.
+- `nuschl-musicbot` covers text sanitising, per-listener keys, attachment
+  changes, DJ controls, delivery to large groups and refusal handling.
+- The desktop checks dismissal across account and guest presence changes.
 - `tests/integration_screenshots.py` (local-only: a private headless GNOME
   Shell on the host GPU): a loopback `nuschld`, scripted bots and the desktop in
   one channel. It presses the listen control and asserts the bot receives

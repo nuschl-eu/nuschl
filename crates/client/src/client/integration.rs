@@ -4,19 +4,58 @@
 //! sender and surface, drops it when the sender's presence goes, and sends a
 //! press back to the exact presence that drew it.
 //!
-//! This is not an executable UI: the bytes decode into a closed set of nodes
-//! and the frontend draws them with native widgets. The reserved data IDs
-//! never reach [`Client::plugin_data`](crate::Client::plugin_data).
-use super::{Client, plugin::ReceivedPluginData};
+//! The frontend draws a closed set of nodes with native widgets. The SDK
+//! handles the kit's reserved data IDs internally.
+use super::{
+    Client,
+    plugin::{MAX_KIT_REQUESTS, ReceivedPluginData},
+};
 use crate::server::{ServerState, Status};
-use nuschl_core::integration::{Action, Icon, KIT_ACTION_DATA_ID, Node, Surface};
+use nuschl_core::integration::{Icon, KIT_ACTION_DATA_ID, Surface};
 use nuschl_protocol::plugin::{Payload, Refusal};
+use std::collections::VecDeque;
 
 /// Surfaces kept per server; the oldest is dropped beyond this.
 pub const MAX_SURFACES: usize = 64;
 
 /// How long after pressing a card's web control its answer may arrive.
 const WEB_REQUEST_MS: u64 = 30_000;
+
+#[derive(Clone, Debug)]
+struct PageRequest {
+    request: u64,
+    sender: u32,
+    instance: u64,
+    key: u32,
+    expires: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Kit {
+    next_key: u32,
+    pages: VecDeque<PageRequest>,
+    // Latest withdrawals, keyed by presence and surface.
+    withdrawn: VecDeque<((u32, u64, u32), u64)>,
+}
+
+impl ServerState {
+    pub(super) fn clear_surfaces(&mut self) {
+        self.surfaces.clear();
+        self.kit = Kit::default();
+    }
+
+    pub(super) fn forget_surfaces(&mut self, sender: u32) {
+        self.surfaces.retain(|entry| entry.sender != sender);
+        self.kit
+            .withdrawn
+            .retain(|((session, ..), _)| *session != sender);
+        self.kit.pages.retain(|page| page.sender != sender);
+    }
+
+    pub(super) fn cancel_page(&mut self, request: u64) {
+        self.kit.pages.retain(|page| page.request != request);
+    }
+}
 
 /// One surface as its sender's presence announced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,10 +100,8 @@ impl Client {
     }
 
     /// Presses `control` on the surface `id` that `sender` announced at
-    /// `revision`. The sender is part of the identity: two bots may publish the
-    /// same surface id at the same revision. Refused when the surface was
-    /// replaced, its sender left, or the send is not admitted; the bot never
-    /// learns of a press for another revision.
+    /// `revision`. Only enabled remote controls on the live revision can send
+    /// a press. The desktop handles the headphones control locally.
     pub fn press_surface(
         &mut self,
         index: usize,
@@ -79,7 +116,7 @@ impl Client {
         if server.status != Status::Connected {
             return Err(Refusal::NotConnected);
         }
-        let web = server
+        let entry = server
             .surfaces
             .iter()
             .find(|entry| {
@@ -89,35 +126,34 @@ impl Client {
                     && entry.surface.revision == revision
             })
             .filter(|entry| entry.live(server))
-            .map(|entry| {
-                entry.surface.nodes.iter().any(|node| {
-                    matches!(
-                        node,
-                        Node::Buttons(buttons)
-                            if buttons
-                                .iter()
-                                .any(|button| button.id == control && button.icon == Icon::Web)
-                    )
-                })
-            })
             .ok_or(Refusal::NotConnected)?;
-        if web {
-            // The bot answers a web press with a private link, and only a
-            // press it just received may open one.
-            server.web_request = Some((sender, sender_instance, now + WEB_REQUEST_MS));
-        }
-        let key = server.kit_key;
-        server.kit_key = server.kit_key.wrapping_add(1);
-        let action = Action {
-            surface: id,
-            revision,
-            control,
-            key,
-        };
+        let button = entry
+            .surface
+            .button(control)
+            .filter(|button| button.enabled && button.icon != Icon::Headphones)
+            .ok_or_else(|| Refusal::Unavailable("This card control is unavailable.".into()))?;
+        let web = button.icon == Icon::Web;
+        let key = server.kit.next_key;
+        server.kit.next_key = key.wrapping_add(1);
+        let action = entry.surface.action(control, key);
         let payload = Payload::new(KIT_ACTION_DATA_ID.to_owned(), action.encode())
             .map_err(Refusal::Payload)?;
         let request = self.send_payload(index, &[(sender, sender_instance)], payload)?;
         self.plugin_data.kit_request(request);
+        if web {
+            let pages = &mut self.servers[index].kit.pages;
+            pages.retain(|page| now <= page.expires);
+            if pages.len() == MAX_KIT_REQUESTS {
+                pages.pop_front();
+            }
+            pages.push_back(PageRequest {
+                request,
+                sender,
+                instance: sender_instance,
+                key,
+                expires: now.saturating_add(WEB_REQUEST_MS),
+            });
+        }
         Ok(())
     }
 
@@ -125,25 +161,19 @@ impl Client {
     /// client hands it to the platform to open; it opens nothing without a
     /// press that just asked this sender for it.
     pub(super) fn kit_link(&mut self, index: usize, data: &ReceivedPluginData) {
-        let Ok(url) = std::str::from_utf8(data.payload.data()) else {
+        let Ok((key, url)) = nuschl_core::integration::decode_link(data.payload.data()) else {
             return;
         };
-        if nuschl_core::integration::link(url).is_err() {
-            return;
-        }
-        let now = self.now_ms();
-        let Some(server) = self.servers.get_mut(index) else {
+        let pages = &mut self.servers[index].kit.pages;
+        let Some(position) = pages.iter().position(|page| {
+            page.sender == data.sender
+                && page.instance == data.sender_instance
+                && page.key == key
+                && self.now_ms <= page.expires
+        }) else {
             return;
         };
-        let asked = server
-            .web_request
-            .is_some_and(|(sender, instance, expires)| {
-                sender == data.sender && instance == data.sender_instance && now <= expires
-            });
-        if !asked {
-            return;
-        }
-        server.web_request = None;
+        pages.remove(position);
         self.updates.push(crate::Update::Link(url.to_owned()));
     }
 
@@ -161,53 +191,41 @@ impl Client {
         {
             return;
         }
-        // A new presence owns no revision of its predecessor's surface.
-        server.surfaces.retain(|entry| {
-            entry.sender != data.sender || entry.sender_instance == data.sender_instance
-        });
-        if surface.nodes.is_empty() {
-            // An empty surface withdraws the card, and only one newer than the
-            // revision the sender already published: a late or duplicated
-            // withdrawal leaves the current card in place.
-            server.surfaces.retain(|entry| {
-                entry.sender != data.sender
-                    || entry.sender_instance != data.sender_instance
-                    || entry.surface.id != surface.id
-                    || entry.surface.revision >= surface.revision
-            });
-            return;
-        }
-        let received_ms = self.now_ms;
-        if let Some(existing) = server.surfaces.iter_mut().find(|entry| {
-            entry.sender == data.sender
-                && entry.sender_instance == data.sender_instance
-                && entry.surface.id == surface.id
-        }) {
-            if surface.revision <= existing.surface.revision {
+        let key = (data.sender, data.sender_instance, surface.id);
+        let withdrawn = &mut server.kit.withdrawn;
+        if let Some(position) = withdrawn.iter().position(|(id, _)| *id == key) {
+            if surface.revision <= withdrawn[position].1 {
                 return;
             }
-            existing.surface = surface;
-            existing.received_ms = received_ms;
-            existing.sender_user_id = data.sender_user_id;
+            withdrawn.remove(position);
+        }
+        let cards = &mut server.surfaces;
+        if let Some(position) = cards
+            .iter()
+            .position(|entry| (entry.sender, entry.sender_instance, entry.surface.id) == key)
+        {
+            if surface.revision <= cards[position].surface.revision {
+                return;
+            }
+            cards.remove(position);
+        }
+        if surface.nodes.is_empty() {
+            if withdrawn.len() == MAX_SURFACES {
+                withdrawn.pop_front();
+            }
+            withdrawn.push_back((key, surface.revision));
             return;
         }
-        if server.surfaces.len() >= MAX_SURFACES {
-            // Drop the oldest announcement, not the newest card.
-            if let Some((oldest, _)) = server
-                .surfaces
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.received_ms)
-            {
-                server.surfaces.remove(oldest);
-            }
+        // Revisions go to the back, preserving arrival order even within a batch.
+        if cards.len() == MAX_SURFACES {
+            cards.remove(0);
         }
-        server.surfaces.push(ReceivedSurface {
+        cards.push(ReceivedSurface {
             sender: data.sender,
             sender_instance: data.sender_instance,
             sender_user_id: data.sender_user_id,
             surface,
-            received_ms,
+            received_ms: self.now_ms,
         });
     }
 

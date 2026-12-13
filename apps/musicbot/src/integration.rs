@@ -4,17 +4,15 @@
 //! client interpolates the position between revisions, so a playing song
 //! sends nothing per second. A press names the revision it was drawn from,
 //! and a press for a replaced revision is ignored.
-use crate::{
-    mumble::View,
-    player::{Player, State},
-};
-use nuschl_core::integration::{
-    Button, Icon, KIT_DATA_ID, MAX_LABEL, MAX_TEXT, Node, Style, Surface,
-};
-use nuschl_protocol::plugin::Payload;
+use crate::player::{Player, State};
+use nuschl_core::integration::{Button, Icon, KIT_DATA_ID, MAX_TEXT, Node, Style, Surface};
+use nuschl_protocol::plugin::{Payload, Refusal};
 use nuschl_session::connection::{Command, MAX_ACTION_TARGETS};
 use std::collections::HashMap;
-use tokio::sync::mpsc;
+use tokio::{
+    sync::mpsc,
+    time::{Duration, Instant, sleep_until},
+};
 
 /// The surface id this bot publishes.
 pub const SURFACE: u32 = 1;
@@ -34,114 +32,172 @@ pub enum Pressed {
     Web,
 }
 
-/// What the bot has sent to each listener, so a joiner gets the current card
-/// without a per-second message.
+type Presence = (u32, u64);
+
+/// Entry numbers belong to a single player. Each revision describes one
+/// attachment and the playback state under the same player lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Song {
+    player: usize,
+    entry: u64,
+    paused: bool,
+    buffering: bool,
+    dj: bool,
+}
+
+impl Song {
+    fn current(player: usize, state: &State) -> Option<Self> {
+        let playing = state.now_playing()?;
+        Some(Self {
+            player,
+            entry: playing.entry.id,
+            paused: state.paused,
+            buffering: playing.buffering,
+            dj: state.dj.is_some(),
+        })
+    }
+}
+
+/// Delivery and press keys belong to a listener on the current revision.
+#[derive(Default)]
+struct Listener {
+    request: Option<u64>,
+    last_key: Option<u32>,
+}
+
 #[derive(Default)]
 pub struct Cards {
     revision: u64,
-    /// The logical state of the last card: queue entry, paused, buffering and
-    /// listener count. The position is deliberately absent; it is a baseline
-    /// a client interpolates.
-    signature: Option<(u64, bool, bool, usize)>,
-    sent: HashMap<u32, (u64, u64)>,
+    song: Option<Song>,
+    listeners: HashMap<Presence, Listener>,
     request: u64,
-    /// The client's key of the last press applied, so a repeat of it is one
-    /// action rather than two.
-    applied_key: Option<u32>,
+    retry_at: Option<Instant>,
+    disabled: bool,
 }
 
 impl Cards {
-    /// Sends a new revision to the listeners when the song, pause state,
-    /// buffering state or listener count changes, and to a listener who just
-    /// arrived. A playing position alone never sends anything.
-    pub fn sync(&mut self, player: &Player, view: &View, commands: &mpsc::Sender<Command>) {
-        let listeners = view.listener_sessions();
-        let state = player.state();
-        let signature = state.now_playing().map(|playing| {
-            (
-                playing.entry.id,
-                state.paused,
-                playing.buffering,
-                listeners.len(),
-            )
-        });
-        if signature == self.signature {
-            let behind = listeners.iter().any(|(session, instance)| {
-                self.sent.get(session) != Some(&(*instance, self.revision))
-            });
-            if !behind {
-                return;
-            }
+    /// Wake the session even if playback stays paused through a rate limit.
+    pub async fn retry_due(&self) {
+        match self.retry_at {
+            Some(at) => sleep_until(at).await,
+            None => std::future::pending().await,
         }
-        drop(state);
-        self.revision = self.revision.saturating_add(1);
-        let surface = match signature {
-            Some(_) => build(&player.state(), self.revision, listeners.len()),
-            // Nothing plays: an empty surface withdraws the card.
-            None => Surface {
-                id: SURFACE,
-                revision: self.revision,
-                nodes: Vec::new(),
-            },
-        };
-        if send(commands, &listeners, &mut self.request, &surface).is_none() {
-            // Refused locally (rate or queue): the next event retries.
+    }
+
+    /// Retry only the refused recipients of this revision. Page replies use
+    /// request zero and have their own lifetime.
+    pub fn refused(&mut self, request: u64, reason: Refusal) {
+        if self.disabled || request == 0 {
             return;
         }
-        self.signature = signature;
-        self.sent.clear();
-        for (session, instance) in listeners {
-            self.sent.insert(session, (instance, self.revision));
+        let mut matched = false;
+        for listener in self.listeners.values_mut() {
+            if listener.request == Some(request) {
+                listener.request = None;
+                matched = true;
+            }
+        }
+        if !matched {
+            return;
+        }
+        match reason {
+            Refusal::RateLimited { retry_after_ms } => {
+                let at = Instant::now() + Duration::from_millis(retry_after_ms);
+                self.retry_at = self.retry_at.max(Some(at));
+            }
+            // The next presence update supplies the current recipients.
+            Refusal::ReceiverChanged => {}
+            _ => {
+                self.disabled = true;
+                self.retry_at = None;
+            }
         }
     }
 
-    /// The request id of a send that is not a card revision (a page link).
-    pub fn link_request(&mut self) -> u64 {
-        self.request = self.request.wrapping_add(1);
-        self.request
-    }
-
-    /// Records a press's key; false when it is the same press again, which the
-    /// client repeats only on a retry.
-    fn fresh(&mut self, key: u32) -> bool {
-        if self.applied_key == Some(key) {
-            return false;
+    pub fn sync(
+        &mut self,
+        index: usize,
+        player: &Player,
+        listeners: impl Iterator<Item = Presence>,
+        commands: &mpsc::Sender<Command>,
+    ) {
+        if self.disabled {
+            return;
         }
-        self.applied_key = Some(key);
-        true
+        let mut receivers: Vec<_> = listeners.collect();
+        let audience_changed = self.listeners.len() != receivers.len()
+            || receivers.iter().any(|id| !self.listeners.contains_key(id));
+        let state = player.state();
+        let song = Song::current(index, &state);
+        if self.song != song || audience_changed {
+            self.song = song;
+            self.revision += 1;
+            self.listeners.clear();
+            self.listeners
+                .extend(receivers.iter().map(|&id| (id, Listener::default())));
+        } else if self.retry_at.is_none() {
+            return;
+        }
+        if self.retry_at.is_some_and(|at| at > Instant::now()) {
+            return;
+        }
+        self.retry_at = None;
+        if receivers.is_empty() {
+            return;
+        }
+        let surface = build(&state, self.revision, self.listeners.len());
+        drop(state);
+        receivers.retain(|id| self.listeners[id].request.is_none());
+        let Ok(bytes) = surface.encode() else { return };
+        let Ok(payload) = Payload::new(KIT_DATA_ID.into(), bytes) else {
+            return;
+        };
+        for chunk in receivers.chunks(MAX_ACTION_TARGETS) {
+            self.request += 1;
+            let command = Command::PluginData {
+                request: self.request,
+                receivers: chunk.to_vec(),
+                payload: payload.clone(),
+            };
+            match commands.try_send(command) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.retry_at = Some(Instant::now() + Duration::from_millis(100));
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+            for id in chunk {
+                self.listeners.get_mut(id).unwrap().request = Some(self.request);
+            }
+        }
     }
 
-    /// The session refused a send (rate or queue): the next sync retries.
-    pub fn retry(&mut self) {
-        self.sent.clear();
-    }
-
-    /// A press for this bot's card. `None` when it is not ours, stale, or the
-    /// same press arrived twice.
     pub fn press(
         &mut self,
+        index: usize,
         player: &Player,
+        sender: Presence,
         action: nuschl_core::integration::Action,
     ) -> Option<Pressed> {
-        if action.surface != SURFACE || action.revision != self.revision {
+        let song = self.song?;
+        if self.disabled || action.surface != SURFACE || action.revision != self.revision {
             return None;
         }
-        if !self.fresh(action.key) {
+        let listener = self.listeners.get_mut(&sender)?;
+        listener.request?;
+        if listener.last_key == Some(action.key) {
             return None;
         }
-        match action.control {
-            PLAY_PAUSE => {
-                let paused = player.state().paused;
-                player.set_paused(!paused);
-                Some(Pressed::Applied)
-            }
-            NEXT => {
-                player.skip();
-                Some(Pressed::Applied)
-            }
-            WEB => Some(Pressed::Web),
-            _ => None,
-        }
+        let current = |state: &State| Song::current(index, state) == Some(song);
+        let result = match action.control {
+            PLAY_PAUSE if player.set_paused_if(!song.paused, current) => Pressed::Applied,
+            NEXT if !song.dj && player.skip_if(current) => Pressed::Applied,
+            WEB if current(&player.state()) => Pressed::Web,
+            _ => return None,
+        };
+        listener.last_key = Some(action.key);
+        Some(result)
     }
 }
 
@@ -197,7 +253,7 @@ fn build(state: &State, revision: u64, listeners: usize) -> Surface {
         Button {
             id: 0,
             icon: Icon::Headphones,
-            label: text("Listen", "Listen", MAX_LABEL),
+            label: "Listen".into(),
             enabled: true,
         },
         Button {
@@ -213,15 +269,15 @@ fn build(state: &State, revision: u64, listeners: usize) -> Surface {
         Button {
             id: NEXT,
             icon: Icon::Next,
-            label: text("Next", "Next", MAX_LABEL),
-            enabled: true,
+            label: "Next".into(),
+            enabled: state.dj.is_none(),
         },
         // Drawn at the right of the same row: the page carries a token minted
         // for this user, so the bot answers the press with a link.
         Button {
             id: WEB,
             icon: Icon::Web,
-            label: text("Web", "Web", MAX_LABEL),
+            label: "Web".into(),
             enabled: true,
         },
     ]));
@@ -234,31 +290,6 @@ fn build(state: &State, revision: u64, listeners: usize) -> Surface {
     }
 }
 
-/// Sends the surface to every listener, one message per
-/// [`MAX_ACTION_TARGETS`] receivers: the session refuses a send that names more.
-/// `None` when the first message the queue refused, so the caller retries.
-fn send(
-    commands: &mpsc::Sender<Command>,
-    receivers: &[(u32, u64)],
-    request: &mut u64,
-    surface: &Surface,
-) -> Option<u64> {
-    let payload = Payload::new(KIT_DATA_ID.to_owned(), surface.encode().ok()?).ok()?;
-    let mut last = None;
-    for chunk in receivers.chunks(MAX_ACTION_TARGETS) {
-        *request = request.wrapping_add(1);
-        commands
-            .try_send(Command::PluginData {
-                request: *request,
-                receivers: chunk.to_vec(),
-                payload: payload.clone(),
-            })
-            .ok()?;
-        last = Some(*request);
-    }
-    last
-}
-
 /// A line the kit accepts: one line without control characters, `fallback`
 /// when the source held nothing else, and never cut through a UTF-8 sequence.
 /// Metadata arrives as the library sends it, and an empty title would make the
@@ -266,24 +297,14 @@ fn send(
 fn text(source: &str, fallback: &str, max: usize) -> String {
     let clean: String = source.chars().filter(|c| !c.is_control()).collect();
     let clean = clean.trim();
-    if clean.is_empty() {
-        return fallback.to_owned();
-    }
-    let mut end = clean.len().min(max);
-    while end > 0 && !clean.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cut = clean[..end].trim();
-    if cut.is_empty() {
-        fallback.to_owned()
-    } else {
-        cut.to_owned()
-    }
+    let cut = clean[..clean.floor_char_boundary(max)].trim_end();
+    if cut.is_empty() { fallback } else { cut }.to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::tests::playing;
 
     #[test]
     fn text_clips_on_character_boundaries() {
@@ -301,61 +322,173 @@ mod tests {
         assert_eq!(text("", "Unknown artist", 20), "Unknown artist");
     }
 
-    #[test]
-    fn a_web_press_asks_for_the_page() {
-        let player = Player::new(
-            "test".into(),
-            50,
-            crate::player::Ducking::default(),
-            crate::player::Changes::default(),
-        );
-        let mut cards = Cards {
-            revision: 4,
-            ..Cards::default()
+    fn next_card(queue: &mut mpsc::Receiver<Command>) -> (u64, Vec<Presence>, Surface) {
+        let Command::PluginData {
+            request,
+            receivers,
+            payload,
+        } = queue.try_recv().unwrap()
+        else {
+            panic!("expected a card");
         };
-        let press = |control, key| nuschl_core::integration::Action {
-            surface: SURFACE,
-            revision: 4,
-            control,
-            key,
-        };
-        assert_eq!(cards.press(&player, press(WEB, 9)), Some(Pressed::Web));
-        // The same press again is one action; a stale revision is none at all.
-        assert_eq!(cards.press(&player, press(WEB, 9)), None);
-        assert_eq!(cards.press(&player, press(WEB, 10)), Some(Pressed::Web));
-        let mut stale = press(NEXT, 11);
-        stale.revision = 3;
-        assert_eq!(cards.press(&player, stale), None);
+        assert_eq!(payload.data_id(), KIT_DATA_ID);
+        (request, receivers, Surface::decode(payload.data()).unwrap())
     }
 
-    #[test]
-    fn a_repeated_press_is_one_action() {
-        let mut cards = Cards::default();
-        assert!(cards.fresh(7));
-        assert!(!cards.fresh(7), "the same press again");
-        assert!(cards.fresh(8), "the next press");
-    }
+    const A: Presence = (1, 11);
+    const B: Presence = (2, 22);
 
     #[test]
-    fn the_card_reaches_past_one_message_of_receivers() {
+    fn each_listener_has_their_own_press_keys() {
+        let player = playing("Song");
         let (commands, mut queue) = mpsc::channel(8);
-        let surface = Surface {
-            id: SURFACE,
-            revision: 1,
-            nodes: Vec::new(),
-        };
-        let receivers: Vec<(u32, u64)> = (0..(MAX_ACTION_TARGETS as u32 + 5))
-            .map(|session| (session, 1))
-            .collect();
-        let mut request = 0;
-        assert_eq!(send(&commands, &receivers, &mut request, &surface), Some(2));
-        let first = queue.try_recv().expect("the first message");
-        let second = queue.try_recv().expect("the second message");
-        for command in [first, second] {
-            let Command::PluginData { receivers, .. } = command else {
-                panic!("a plugin-data send");
-            };
-            assert!(receivers.len() <= MAX_ACTION_TARGETS);
+        let mut cards = Cards::default();
+        cards.sync(0, &player, [A, B].into_iter(), &commands);
+        let (_, _, card) = next_card(&mut queue);
+        let web = card.action(WEB, 0);
+        assert_eq!(cards.press(0, &player, A, web), Some(Pressed::Web));
+        assert_eq!(cards.press(0, &player, (1, 99), web), None);
+        assert_eq!(
+            cards.press(0, &player, B, card.action(PLAY_PAUSE, 0)),
+            Some(Pressed::Applied)
+        );
+        assert!(player.state().paused);
+        cards.sync(0, &player, [A, B].into_iter(), &commands);
+        assert_eq!(cards.press(0, &player, A, web), None);
+        let (_, _, paused) = next_card(&mut queue);
+        let page = paused.action(WEB, 1);
+        for listener in [A, B] {
+            assert_eq!(cards.press(0, &player, listener, page), Some(Pressed::Web));
         }
+        assert_eq!(cards.press(0, &player, A, page), None);
+        assert_eq!(
+            cards.press(0, &player, A, paused.action(WEB, 2)),
+            Some(Pressed::Web)
+        );
+    }
+
+    #[test]
+    fn attaching_another_player_replaces_the_song_and_its_controls() {
+        let first = playing("First");
+        let second = playing("Second");
+        let (commands, mut queue) = mpsc::channel(8);
+        let mut cards = Cards::default();
+        cards.sync(0, &first, [A].into_iter(), &commands);
+        let (_, _, old) = next_card(&mut queue);
+        let skip = old.action(NEXT, 0);
+        assert_eq!(cards.press(1, &second, A, skip), None);
+        cards.sync(1, &second, [A].into_iter(), &commands);
+        let (_, _, new) = next_card(&mut queue);
+        assert!(new.revision > old.revision);
+        assert!(matches!(&new.nodes[0], Node::Text { text, .. } if text == "Second"));
+        assert_eq!(cards.press(1, &second, A, skip), None);
+        assert_eq!(
+            cards.press(1, &second, A, new.action(NEXT, 1)),
+            Some(Pressed::Applied)
+        );
+        cards.sync(1, &second, [A].into_iter(), &commands);
+        assert!(next_card(&mut queue).2.nodes.is_empty());
+    }
+
+    #[test]
+    fn dj_mode_disables_next_and_keeps_room_pause() {
+        let player = playing("Song");
+        let (commands, mut queue) = mpsc::channel(8);
+        let mut cards = Cards::default();
+        cards.sync(0, &player, [A].into_iter(), &commands);
+        let (_, _, old) = next_card(&mut queue);
+        player.set_dj(true);
+        assert_eq!(cards.press(0, &player, A, old.action(NEXT, 0)), None);
+        cards.sync(0, &player, [A].into_iter(), &commands);
+        let (_, _, dj) = next_card(&mut queue);
+        assert!(!dj.button(NEXT).unwrap().enabled);
+        assert_eq!(cards.press(0, &player, A, dj.action(NEXT, 1)), None);
+        assert_eq!(
+            cards.press(0, &player, A, dj.action(PLAY_PAUSE, 2)),
+            Some(Pressed::Applied)
+        );
+        assert!(player.state().paused);
+    }
+
+    #[test]
+    fn permanent_refusal_stops_card_sends_for_the_connection() {
+        let player = playing("Song");
+        for reason in [Refusal::ServerTooOld, Refusal::EndToEnd] {
+            let (commands, mut queue) = mpsc::channel(8);
+            let mut cards = Cards::default();
+            cards.sync(0, &player, [A].into_iter(), &commands);
+            let (request, _, _) = next_card(&mut queue);
+            cards.refused(request, reason);
+            cards.sync(0, &player, [A].into_iter(), &commands);
+            cards.sync(0, &player, [A, B].into_iter(), &commands);
+            assert!(queue.is_empty());
+            assert!(cards.retry_at.is_none());
+        }
+    }
+
+    #[test]
+    fn a_replaced_receiver_waits_for_the_current_presence() {
+        let player = playing("Song");
+        let (commands, mut queue) = mpsc::channel(8);
+        let mut cards = Cards::default();
+        cards.sync(0, &player, [A].into_iter(), &commands);
+        let (request, _, card) = next_card(&mut queue);
+        cards.refused(request, Refusal::ReceiverChanged);
+        cards.sync(0, &player, [A].into_iter(), &commands);
+        assert!(queue.is_empty());
+        assert_eq!(cards.press(0, &player, A, card.action(WEB, 0)), None);
+        let replacement = (A.0, A.1 + 1);
+        cards.sync(0, &player, [replacement].into_iter(), &commands);
+        assert_eq!(next_card(&mut queue).1, [replacement]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_delivers_the_latest_revision_after_it_drains() {
+        let player = playing("Song");
+        let (commands, mut queue) = mpsc::channel(1);
+        let mut cards = Cards::default();
+        commands.try_send(Command::AcceptPluginData(true)).unwrap();
+        cards.sync(0, &player, [A].into_iter(), &commands);
+        player.set_paused(true);
+        cards.sync(0, &player, [B].into_iter(), &commands);
+        queue.try_recv().unwrap();
+        cards.retry_due().await;
+        cards.sync(0, &player, [B].into_iter(), &commands);
+        let (_, listeners, card) = next_card(&mut queue);
+        assert_eq!(listeners, [B]);
+        assert_eq!(card.button(PLAY_PAUSE).unwrap().icon, Icon::Play);
+        assert_eq!(cards.press(0, &player, A, card.action(WEB, 0)), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_refused_receivers_retry_at_the_session_deadline() {
+        let player = playing("Song");
+        let (commands, mut queue) = mpsc::channel(8);
+        let mut cards = Cards::default();
+        let listeners = || (1..=MAX_ACTION_TARGETS as u32 + 5).map(|id| (id, 1));
+        cards.sync(0, &player, listeners(), &commands);
+        let (_, first, _) = next_card(&mut queue);
+        let (request, second, card) = next_card(&mut queue);
+        assert_eq!((first.len(), second.len()), (MAX_ACTION_TARGETS, 5));
+        cards.refused(0, Refusal::ServerTooOld);
+        cards.refused(
+            request,
+            Refusal::RateLimited {
+                retry_after_ms: 500,
+            },
+        );
+        let start = Instant::now();
+        cards.sync(0, &player, listeners(), &commands);
+        assert!(queue.is_empty());
+        cards.retry_due().await;
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        cards.sync(0, &player, listeners(), &commands);
+        let (_, retried, retry) = next_card(&mut queue);
+        assert_eq!(retried, second);
+        assert_eq!(retry.revision, card.revision);
+        cards.refused(request, Refusal::ServerTooOld);
+        cards.sync(0, &player, listeners(), &commands);
+        assert!(queue.is_empty());
+        assert!(!cards.disabled);
     }
 }

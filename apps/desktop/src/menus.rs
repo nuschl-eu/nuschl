@@ -47,7 +47,6 @@ pub enum MenuTarget {
     VideoFeeds(u64),
     /// The cards this server has, drawn by `crate::integrations::cards`. Open
     /// across toggles, so several are shown or hidden in one visit.
-    /// Stays open: the user toggles several cards in a row.
     Integrations,
 }
 
@@ -866,28 +865,14 @@ impl Desktop {
             let Some(index) = menu.origin.local_index(self) else {
                 return entries;
             };
-            let server = self.client.servers[index].id.clone();
-            let rows: Vec<_> = self
-                .client
-                .surfaces(index)
-                .iter()
-                .map(|entry| {
-                    let key = crate::integrations::surface_key(&server, entry);
-                    let shown = !self.dismissed_surfaces.contains(&key);
-                    (
-                        key,
-                        shown,
-                        crate::integrations::describe(self, index, entry),
-                    )
-                })
-                .collect();
-            for (key, shown, label) in rows {
+            let server = &self.client.servers[index].id;
+            for entry in self.client.surfaces(index) {
+                let key = crate::integrations::surface_key(server, entry);
+                let shown = !self.dismissed_surfaces.contains(&key);
+                let label = crate::integrations::describe(self, index, entry);
                 let id = format!(
-                    "integration:{}-{}-{}-{}",
-                    key.0,
-                    key.1.unwrap_or(0),
-                    key.2,
-                    key.3
+                    "integration:{server}-{}-{}",
+                    entry.sender_instance, entry.surface.id
                 );
                 let mut item = local_item(label, "check", move |this, _, _, cx| {
                     this.toggle_integration(key.clone(), cx);

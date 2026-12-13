@@ -285,6 +285,7 @@ mod plugin;
 mod share;
 pub(crate) use call::EndedCall;
 pub use call::{Call, MAX_CALLS, OwnCall};
+pub(crate) use integration::Kit;
 pub use integration::{MAX_SURFACES, ReceivedSurface};
 pub use plugin::{
     MAX_PLUGIN_QUEUE, MAX_PLUGIN_QUEUE_BYTES, MAX_PLUGIN_RECEIVERS, PluginDataEvent,
@@ -655,7 +656,7 @@ impl Client {
                 server.certificate = None;
                 server.dismiss_notice();
                 server.calls.clear();
-                server.surfaces.clear();
+                server.clear_surfaces();
                 // It joins the channel you were last in there.
                 let id = server.id.clone();
                 self.forget_plugin_data(&id);
@@ -757,7 +758,7 @@ impl Client {
         }
         server.users.clear();
         server.calls.clear();
-        server.surfaces.clear();
+        server.clear_surfaces();
         server.talking.clear();
         server.transport = None;
         server.audio_status = "Audio disconnected".into();
@@ -2319,7 +2320,7 @@ impl Client {
                     }
                     server.users.clear();
                     server.calls.clear();
-                    server.surfaces.clear();
+                    server.clear_surfaces();
                     server.talking.clear();
                     server.transport = None;
                     server.permissions.clear();
@@ -3290,7 +3291,11 @@ impl Client {
                         .get(&user.session)
                         .is_none_or(|own| own.instance == 0);
                 let arrived = user.clone();
-                server.users.insert(user.session, user);
+                if let Some(old) = server.users.insert(user.session, user)
+                    && old.instance != arrived.instance
+                {
+                    server.forget_surfaces(old.session);
+                }
                 if own_arrived {
                     fetch_pending_avatars(self.platform.as_ref(), server);
                 }
@@ -3326,6 +3331,7 @@ impl Client {
                     self.platform.play_sound(&server.id, sound);
                 }
                 server.users.remove(&session);
+                server.forget_surfaces(session);
                 server.talking.remove(&session);
                 server.legacy_voice.remove(&session);
             }

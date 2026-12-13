@@ -751,21 +751,34 @@ impl Player {
 
     /// Ends the current song; the next one starts unless paused.
     pub fn skip(&self) {
+        self.skip_if(|_| true);
+    }
+
+    /// Check the card's snapshot and apply its control under one lock.
+    pub fn skip_if(&self, current: impl FnOnce(&State) -> bool) -> bool {
         self.change(|state| {
-            if state.current.is_some() {
-                state.finish_current(HistoryOutcome::Skipped, None, wall_clock_ms);
-                self.reset_browser();
+            if state.current.is_none() || !current(state) {
+                return false;
             }
-        });
+            state.finish_current(HistoryOutcome::Skipped, None, wall_clock_ms);
+            self.reset_browser();
+            true
+        })
     }
 
     pub fn set_paused(&self, paused: bool) {
+        self.set_paused_if(paused, |_| true);
+    }
+
+    pub fn set_paused_if(&self, paused: bool, current: impl FnOnce(&State) -> bool) -> bool {
         self.change(|state| {
-            if state.paused != paused {
-                state.paused = paused;
-                self.reset_browser();
+            if state.paused == paused || !current(state) {
+                return false;
             }
-        });
+            state.paused = paused;
+            self.reset_browser();
+            true
+        })
     }
 
     pub fn set_volume(&self, volume: u8) {
@@ -1211,7 +1224,7 @@ fn apply_gain(frame: &mut [f32], from: f32, to: f32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn track(id: &str) -> Track {
@@ -1243,6 +1256,13 @@ mod tests {
 
     fn player() -> Player {
         Player::new("test".into(), 50, Ducking::default(), Changes::default())
+    }
+
+    pub(crate) fn playing(title: &str) -> Player {
+        let player = player();
+        player.enqueue(vec![track(title)], "DJ", None);
+        start_next(&player);
+        player
     }
 
     fn start_next(player: &Player) -> (u64, u64) {

@@ -9,8 +9,7 @@
 //!
 //! Two cards at most sit between the channel list and the voice status, so the
 //! list gives up the height they take. Hiding one is the user's choice and
-//! lasts for the session: the compact row it leaves brings the card back, and a
-//! later revision of a hidden surface stays hidden.
+//! lasts for the session. The integrations picker brings hidden cards back.
 use std::time::Duration;
 
 use gpui_kit::{prelude::*, *};
@@ -68,19 +67,21 @@ fn advancing(this: &Desktop) -> bool {
 /// the voice status, and the rest wait until one is hidden.
 pub const MAX_CARDS: usize = 2;
 
-/// What the user's hidden set names: the server, the sender's account when the
-/// server gave one (the presence otherwise) and the surface id. A presence is
-/// its instance, which a reconnecting session keeps and a new one does not.
-pub(crate) type SurfaceKey = (String, Option<u32>, u64, u32);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Sender {
+    Account(u32),
+    Presence(u64),
+}
 
-/// The hidden-set key of `entry` on the server called `server`.
+/// Dismissals follow registered accounts across reconnects. A guest has a
+/// distinct identity for each presence.
+pub(crate) type SurfaceKey = (String, Sender, u32);
+
 pub(crate) fn surface_key(server: &str, entry: &ReceivedSurface) -> SurfaceKey {
-    (
-        server.to_owned(),
-        entry.sender_user_id,
-        entry.sender_instance,
-        entry.surface.id,
-    )
+    let sender = entry
+        .sender_user_id
+        .map_or(Sender::Presence(entry.sender_instance), Sender::Account);
+    (server.to_owned(), sender, entry.surface.id)
 }
 
 /// The cards of server `index` the user wants to see, above the voice status.
@@ -163,8 +164,6 @@ fn card(
         .unwrap_or('♪')
         .to_uppercase()
         .to_string();
-    let received_ms = entry.received_ms;
-    let now = this.client.now_ms();
     let mut rest = div().w_full().flex().flex_col().gap_2();
     for (position, node) in surface.nodes.iter().enumerate() {
         if matches!(
@@ -176,19 +175,7 @@ fn card(
         ) {
             continue;
         }
-        rest = rest.child(node_view(
-            this,
-            index,
-            &card_id,
-            surface.id,
-            surface.revision,
-            entry,
-            node,
-            position,
-            received_ms,
-            now,
-            cx,
-        ));
+        rest = rest.child(node_view(this, index, &card_id, entry, node, position, cx));
     }
     let header = div()
         .w_full()
@@ -281,18 +268,13 @@ fn key(this: &Desktop, index: usize, entry: &ReceivedSurface) -> SurfaceKey {
     surface_key(&this.client.servers[index].id, entry)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn node_view(
     this: &Desktop,
     index: usize,
     surface: &str,
-    id: u32,
-    revision: u64,
     entry: &ReceivedSurface,
     node: &Node,
     position: usize,
-    received_ms: u64,
-    now: u64,
     cx: &mut Context<Desktop>,
 ) -> AnyElement {
     match node {
@@ -391,7 +373,7 @@ fn node_view(
             advancing,
         } => {
             let elapsed = if *advancing {
-                now.saturating_sub(received_ms)
+                this.client.now_ms().saturating_sub(entry.received_ms)
             } else {
                 0
             };
@@ -447,118 +429,57 @@ fn node_view(
         }
         Node::Buttons(buttons) => {
             let mut row = div().flex().items_center().gap_1();
-            let who = (entry.sender, entry.sender_instance);
-            // A page control sits at the right of the same row, so the card
-            // keeps its height.
+            let (sender, instance) = (entry.sender, entry.sender_instance);
+            let (id, revision) = (entry.surface.id, entry.surface.revision);
             let mut trailing = Vec::new();
             for button in buttons {
-                if button.icon == Icon::Web {
-                    let control = button.id;
-                    let label = button.label.clone();
-                    if !button.enabled {
-                        trailing.push(dimmed(
-                            format!("surface-button-{surface}-{control}"),
-                            Some("web"),
-                            label,
-                        ));
-                        continue;
-                    }
-                    trailing.push(
-                        crate::dialogs::icon_button(
-                            format!("surface-button-{surface}-{control}"),
-                            "web",
-                            label,
-                            TEXT,
-                            Some(ELEVATED),
-                            move |this: &mut Desktop, _, cx: &mut Context<Desktop>| {
-                                if this
-                                    .client
-                                    .press_surface(index, who.0, who.1, id, revision, control)
-                                    .is_ok()
-                                {
-                                    cx.notify();
-                                }
-                            },
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                    continue;
-                }
-                if button.icon == Icon::None {
-                    // A control with a label and no icon: the wire allows it and
-                    // a bot may publish nothing else.
-                    let control = button.id;
-                    let label = button.label.clone();
-                    if !button.enabled {
-                        row = row.child(dimmed(
-                            format!("surface-button-{surface}-{control}"),
-                            None,
-                            label,
-                        ));
-                        continue;
-                    }
-                    row = row.child(crate::dialogs::styled_button(
-                        format!("surface-button-{surface}-{control}"),
-                        label,
-                        crate::dialogs::Tone::Secondary,
-                        move |this: &mut Desktop, _, cx: &mut Context<Desktop>| {
-                            if this
-                                .client
-                                .press_surface(index, who.0, who.1, id, revision, control)
-                                .is_ok()
-                            {
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    ));
-                    continue;
-                }
                 if button.icon == Icon::Headphones {
-                    // The one control the client owns: listening to the card's
-                    // channel. It never becomes a press the bot receives.
                     row = row.child(listen_toggle(this, index, surface, entry, button, cx));
                     continue;
                 }
                 let control = button.id;
+                let button_id = format!("surface-button-{surface}-{control}");
                 let label = button.label.clone();
-                // The transport a player is used to: play and pause carry the
-                // accent, skipping carries the neutral control tint.
-                let background = match button.icon {
-                    Icon::Play | Icon::Pause => ACCENT,
-                    _ => ELEVATED,
+                let press = move |this: &mut Desktop, _: &mut Window, cx: &mut Context<Desktop>| {
+                    if this
+                        .client
+                        .press_surface(index, sender, instance, id, revision, control)
+                        .is_ok()
+                    {
+                        cx.notify();
+                    }
                 };
-                let Some(icon) = transport_icon(button.icon) else {
-                    continue;
-                };
-                if !button.enabled {
-                    // Drawn, dimmed and unpressed: the bot said this control is
-                    // unavailable now and will publish a revision when it is not.
-                    row = row.child(dimmed(
-                        format!("surface-button-{surface}-{control}"),
-                        Some(icon),
+                let icon = transport_icon(button.icon);
+                let element = if !button.enabled {
+                    dimmed(button_id, icon, label)
+                } else if let Some(icon) = icon {
+                    let background = match button.icon {
+                        Icon::Play | Icon::Pause => ACCENT,
+                        _ => ELEVATED,
+                    };
+                    crate::dialogs::icon_button(
+                        button_id,
+                        icon,
                         label,
-                    ));
-                    continue;
+                        TEXT,
+                        Some(background),
+                        press,
+                        cx,
+                    )
+                } else {
+                    crate::dialogs::styled_button(
+                        button_id,
+                        label,
+                        crate::dialogs::Tone::Secondary,
+                        press,
+                        cx,
+                    )
+                };
+                if button.icon == Icon::Web {
+                    trailing.push(element);
+                } else {
+                    row = row.child(element);
                 }
-                row = row.child(crate::dialogs::icon_button(
-                    format!("surface-button-{surface}-{control}"),
-                    icon,
-                    label,
-                    TEXT,
-                    Some(background),
-                    move |this: &mut Desktop, _, cx: &mut Context<Desktop>| {
-                        if this
-                            .client
-                            .press_surface(index, who.0, who.1, id, revision, control)
-                            .is_ok()
-                        {
-                            cx.notify();
-                        }
-                    },
-                    cx,
-                ));
             }
             if !trailing.is_empty() {
                 row = row.child(div().flex_1());
@@ -639,7 +560,8 @@ fn transport_icon(icon: Icon) -> Option<&'static str> {
         Icon::Pause => Some("pause"),
         Icon::Next => Some("next"),
         Icon::Previous => Some("previous"),
-        Icon::None | Icon::Headphones | Icon::Web => None,
+        Icon::Web => Some("web"),
+        Icon::None | Icon::Headphones => None,
     }
 }
 
@@ -675,4 +597,36 @@ fn dimmed(id: String, icon: Option<&'static str>, label: String) -> AnyElement {
 fn clock(ms: u64) -> String {
     let seconds = ms / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Node, ReceivedSurface, surface_key};
+    use nuschl_core::integration::Surface;
+
+    #[test]
+    fn dismissals_follow_accounts_and_distinguish_guest_presences() {
+        let mut card = ReceivedSurface {
+            sender: 1,
+            sender_instance: 10,
+            sender_user_id: Some(0),
+            surface: Surface {
+                id: 1,
+                revision: 1,
+                nodes: vec![Node::Volume],
+            },
+            received_ms: 0,
+        };
+        let account = surface_key("server", &card);
+        card.sender = 2;
+        card.sender_instance = 20;
+        card.surface.revision += 1;
+        assert_eq!(account, surface_key("server", &card));
+        assert_ne!(account, surface_key("other", &card));
+        card.sender_user_id = None;
+        let guest = surface_key("server", &card);
+        assert_ne!(account, guest);
+        card.sender_instance += 1;
+        assert_ne!(guest, surface_key("server", &card));
+    }
 }
