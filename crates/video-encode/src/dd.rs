@@ -65,7 +65,7 @@ pub fn descriptor(
 mod tests {
     use super::*;
     use crate::layers::Pattern;
-    use nuschl_stream_quality::dd::{Dti, Layers};
+    use nuschl_stream_quality::dd::{Dti, Layers, Selector};
     use std::time::Duration;
 
     /// The descriptors of `count` frames with a keyframe first.
@@ -136,6 +136,42 @@ mod tests {
             assert_eq!(frame.references().next(), expected);
             assert_eq!(frame.references().count(), usize::from(!plan.key));
             pattern.commit(plan, u64::from(number));
+        }
+    }
+
+    #[test]
+    fn stable_targets_keep_every_frame_across_number_wrap() {
+        for layering in [Layering::L1T1, Layering::L1T3] {
+            let mut layers = Layers::default();
+            let mut pattern = Pattern::new(layering);
+            let mut viewers = [Selector::default(), Selector::default()];
+            let target = usize::from(layering.layers() - 1);
+            // Each viewer starts at a different keyframe and stays for a full wrap.
+            for index in 0..70_000u64 {
+                let plan = pattern.plan(index.is_multiple_of(4096));
+                let bytes = descriptor(
+                    layering,
+                    plan.template,
+                    index as u16,
+                    plan.key.then_some((1280, 720)),
+                );
+                let timestamp = index * 1500;
+                let now = Duration::from_millis(index * 1000 / 60);
+                let frame = layers.packet(&bytes, 1000, timestamp, now).expect("valid");
+                for (viewer, start) in viewers.iter_mut().zip([0, 4096]) {
+                    if index == start {
+                        viewer.want(Some((target, 0)));
+                    }
+                    if index >= start {
+                        assert_eq!(
+                            viewer.forward(&frame, timestamp, true),
+                            Some(true),
+                            "{layering:?} frame {index}, viewer joined at {start}"
+                        );
+                    }
+                }
+                pattern.commit(plan, index);
+            }
         }
     }
 }
