@@ -12,6 +12,34 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Name the queued message that holds up the current composer.
+pub fn waiting_status(
+    target: Option<&nuschl_client::conversation::ConversationState>,
+    selected: u32,
+    attachments: &[Attachment],
+    settings: &nuschl_session::config::ClientSettings,
+) -> String {
+    match target {
+        Some(channel) if channel.id == selected => {
+            match attachments.iter().filter(|item| !item.ready()).count() {
+                0 => "Waiting for this conversation's attachments…".into(),
+                1 => "Preparing the image…".into(),
+                count => format!("Preparing {count} images…"),
+            }
+        }
+        Some(channel) if !channel.is_direct() => {
+            format!("Waiting for attachments in #{}…", channel.name)
+        }
+        Some(channel) if let Some(peer) = &channel.direct_peer => {
+            format!(
+                "Waiting for attachments in the direct conversation with {}…",
+                crate::names::display_name(peer, settings)
+            )
+        }
+        _ => "Waiting for attachments in another conversation…".into(),
+    }
+}
+
 pub enum Attachment {
     /// Sent as its message's [`Choice`] has it prepared (see [`plan`] and
     /// [`settle`]), and prepared again from `source` when that changes.
@@ -439,6 +467,48 @@ pub fn messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_text_names_the_conversation_holding_the_queue() {
+        use nuschl_client::conversation::ConversationState;
+        use nuschl_session::{config::ClientSettings, connection::TextTarget};
+        let settings = ClientSettings::default();
+        let channel = ConversationState::channel(2, Some(0), "general".into(), 0);
+        let mut direct =
+            ConversationState::direct(3, "alice", TextTarget::Direct(7), "alice".into());
+        let status = |target, selected| waiting_status(target, selected, &[], &settings);
+        assert_eq!(
+            status(Some(&channel), 1),
+            "Waiting for attachments in #general…"
+        );
+        assert_eq!(
+            status(Some(&channel), 2),
+            "Waiting for this conversation's attachments…"
+        );
+        assert_eq!(
+            status(None, 1),
+            "Waiting for attachments in another conversation…"
+        );
+        assert_eq!(status(Some(&direct), 1), status(None, 1));
+        direct.direct_peer = Some(nuschl_session::connection::User {
+            name: "alice".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            waiting_status(Some(&direct), 1, &[], &settings),
+            "Waiting for attachments in the direct conversation with alice…"
+        );
+        let image = Attachment::Image {
+            id: 1,
+            name: "image".into(),
+            source: Source::Bytes(Arc::default()),
+            prepared: None,
+        };
+        assert_eq!(
+            waiting_status(Some(&channel), 2, &[image], &settings),
+            "Preparing the image…"
+        );
+    }
 
     fn image(size: usize) -> String {
         format!(

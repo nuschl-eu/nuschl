@@ -352,8 +352,8 @@ mod tests {
             late: 3,
             duplicate: 1,
             caught_up: 1,
-            concealed_frames: 5,
-            recovered_frames: 3,
+            gap_frames: 5,
+            fec_attempts: 3,
             dry_talkspurts: 1,
             decoder_errors: 2,
             buffered_ms: 60,
@@ -363,10 +363,25 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(
             &mut bytes,
-            &Envelope::new(7, LiveMediaEvent::Playout(playout)),
+            &Envelope::new(
+                7,
+                LiveMediaEvent::Health {
+                    playout,
+                    clipping: false,
+                    echo_guard: false,
+                    double_talk: 0.,
+                    underruns: 1,
+                    playback_ms: 40,
+                },
+            ),
         )?;
         let read: Envelope<LiveMediaEvent> = read_frame(&mut &bytes[..])?.expect("one frame");
-        let LiveMediaEvent::Playout(read) = read.payload else {
+        let LiveMediaEvent::Health {
+            playout: read,
+            underruns: 1,
+            ..
+        } = read.payload
+        else {
             panic!("a playout event must read back as one");
         };
         assert_eq!(read, playout);
@@ -497,11 +512,10 @@ pub enum LiveMediaEvent {
         residual_likelihood: Option<f32>,
         delay_ms: Option<i32>,
     },
-    /// What this device's playout did in the last two-second window (issue
-    /// #17), beside the transport's own packet counters.
-    Playout(nuschl_core::audio::AudioPlayout),
-    /// The adaptive controller's view of the live graph, sent when it changes.
+    /// One two-second window across the streams on this device.
     Health {
+        #[serde(default)]
+        playout: nuschl_core::audio::AudioPlayout,
         /// The microphone reaches full scale before Nuschl receives it.
         clipping: bool,
         /// Persistent residual echo: the transmit gate demands clearer speech

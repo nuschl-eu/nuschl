@@ -58,9 +58,9 @@ fn playout_rows(playout: &AudioPlayout, health: &AudioHealth) -> Vec<Line> {
         playout.received, playout.late, playout.duplicate, playout.caught_up
     );
     let gaps = format!(
-        "{} FEC frames · {} concealed · {}",
-        playout.recovered_frames,
-        playout.concealed_frames,
+        "{} · {} gap frames · {}",
+        plural(playout.fec_attempts, "FEC attempt", "FEC attempts"),
+        playout.gap_frames,
         plural(playout.dry_talkspurts, "dry talkspurt", "dry talkspurts")
     );
     // The jitter buffer and the output ring are separate delays; both are
@@ -82,6 +82,14 @@ fn playout_rows(playout: &AudioPlayout, health: &AudioHealth) -> Vec<Line> {
         ("Gaps", gaps),
         ("Jitter buffer", buffer),
         ("Output device", device),
+        (
+            "Capture",
+            format!(
+                "Clipping {} · Echo guard {}",
+                if health.clipping { "detected" } else { "clear" },
+                if health.echo_guard { "on" } else { "off" }
+            ),
+        ),
     ]
 }
 
@@ -131,13 +139,13 @@ pub fn audio(server: Option<&ServerView>) -> Option<AnyElement> {
             // counters describe this machine.
             .child(group(
                 "This device · all servers, last 2 s".into(),
-                playout_rows(&server.audio.playout, &server.audio.health),
+                playout_rows(&server.audio.health.playout, &server.audio.health),
             ))
             .child(
                 div().text_xs().text_color(color(TEXT_FAINT)).child(
                     text!(
-                        "The connection counts the packets the server sent. Each buffer, \
-                             decoder and output device below counts what it did with them."
+                        "UDP counts include ping replies. FEC attempts can also result in \
+                             concealment when the next packet has no recovery data."
                     )
                     .with_id("audio-diagnostics-note"),
                 ),
@@ -206,8 +214,8 @@ mod tests {
             late: 3,
             duplicate: 1,
             caught_up: 1,
-            concealed_frames: 5,
-            recovered_frames: 3,
+            gap_frames: 5,
+            fec_attempts: 3,
             dry_talkspurts: 1,
             buffered_ms: 60,
             target_ms: 60,
@@ -224,7 +232,7 @@ mod tests {
             rows[0].1,
             "1206 queued · 3 late · 1 duplicate · 1 caught up"
         );
-        assert_eq!(rows[1].1, "3 FEC frames · 5 concealed · 1 dry talkspurt");
+        assert_eq!(rows[1].1, "3 FEC attempts · 5 gap frames · 1 dry talkspurt");
         assert_eq!(rows[2].1, "60 of 60 ms · 2 speakers");
         assert_eq!(rows[3].1, "40 ms buffer · 4 dropouts · 0 decoder errors");
     }
@@ -241,7 +249,10 @@ mod tests {
             ..AudioHealth::default()
         };
         let rows = playout_rows(&playout, &health);
-        assert_eq!(rows[1].1, "0 FEC frames · 0 concealed · 0 dry talkspurts");
+        assert_eq!(
+            rows[1].1,
+            "0 FEC attempts · 0 gap frames · 0 dry talkspurts"
+        );
         assert_eq!(rows[2].1, "40 of 0 ms · 1 speaker");
         assert_eq!(rows[3].1, "0 ms buffer · 1 dropout · 0 decoder errors");
     }

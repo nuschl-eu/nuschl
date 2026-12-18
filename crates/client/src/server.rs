@@ -52,15 +52,13 @@ pub struct AudioInfo {
     pub erle_db: Option<f32>,
     pub residual_echo: Option<f32>,
     pub health: AudioHealth,
-    /// What this device's playout did in its last two-second window (issue
-    /// #17), beside the connection's own counters.
-    pub playout: nuschl_core::audio::AudioPlayout,
 }
 
 /// The media worker's adaptive controller: what it measured and what it did
 /// with Nuschl's own playback buffer and transmit gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AudioHealth {
+    pub playout: nuschl_core::audio::AudioPlayout,
     pub clipping: bool,
     pub echo_guard: bool,
     pub double_talk: f32,
@@ -181,6 +179,9 @@ pub struct ServerState {
     pub users: BTreeMap<u32, User>,
     /// Calls others announced with a card (`Client::calls_in`).
     pub calls: Vec<crate::client::Call>,
+    /// Integration surfaces their senders announced (`Client::surfaces`).
+    pub surfaces: Vec<crate::client::ReceivedSurface>,
+    pub(crate) kit: crate::client::Kit,
     pub(crate) ended_calls: VecDeque<crate::client::EndedCall>,
     /// Channels this connection has seen (cached ones not among them go).
     pub seen_channels: BTreeSet<u32>,
@@ -321,6 +322,8 @@ impl ServerState {
             own_session: None,
             users: BTreeMap::new(),
             calls: Vec::new(),
+            surfaces: Vec::new(),
+            kit: Default::default(),
             ended_calls: VecDeque::new(),
             seen_channels: BTreeSet::new(),
             muted: true,

@@ -202,6 +202,8 @@ pub enum Update {
     OwnMessage,
     /// Something arrived out of sight that deserves a notification.
     Notify(Notification),
+    /// Open this page: a link a bot sent in answer to a card's web control.
+    Link(String),
     /// The Nuschl extension was negotiated (the server's policy, e.g. its
     /// minimum version, is in the server's state).
     Negotiated { server: String },
@@ -278,10 +280,13 @@ pub enum SendError {
 }
 
 mod call;
+mod integration;
 mod plugin;
 mod share;
 pub(crate) use call::EndedCall;
 pub use call::{Call, MAX_CALLS, OwnCall};
+pub(crate) use integration::Kit;
+pub use integration::{MAX_SURFACES, ReceivedSurface};
 pub use plugin::{
     MAX_PLUGIN_QUEUE, MAX_PLUGIN_QUEUE_BYTES, MAX_PLUGIN_RECEIVERS, PluginDataEvent,
     ReceivedPluginData,
@@ -651,6 +656,7 @@ impl Client {
                 server.certificate = None;
                 server.dismiss_notice();
                 server.calls.clear();
+                server.clear_surfaces();
                 // It joins the channel you were last in there.
                 let id = server.id.clone();
                 self.forget_plugin_data(&id);
@@ -752,10 +758,11 @@ impl Client {
         }
         server.users.clear();
         server.calls.clear();
+        server.clear_surfaces();
         server.talking.clear();
         server.transport = None;
         // The next call's playout counters start from its own first window.
-        server.audio.playout = Default::default();
+        server.audio.health = Default::default();
         server.audio_status = "Audio disconnected".into();
         if self
             .navigation
@@ -2315,8 +2322,10 @@ impl Client {
                     }
                     server.users.clear();
                     server.calls.clear();
+                    server.clear_surfaces();
                     server.talking.clear();
                     server.transport = None;
+                    server.audio.health = Default::default();
                     server.permissions.clear();
                     server.reconnecting = Some(format!(
                         "Connection lost: {reason}. Reconnecting in {delay_secs} s (attempt {attempt})…"
@@ -2461,15 +2470,6 @@ impl Client {
             } => {
                 if let Some(index) = self.current(&server, generation) {
                     self.servers[index].audio.health = health;
-                }
-            }
-            Input::AudioPlayout {
-                server,
-                generation,
-                playout,
-            } => {
-                if let Some(index) = self.current(&server, generation) {
-                    self.servers[index].audio.playout = playout;
                 }
             }
             Input::AudioStatus {
@@ -3294,7 +3294,11 @@ impl Client {
                         .get(&user.session)
                         .is_none_or(|own| own.instance == 0);
                 let arrived = user.clone();
-                server.users.insert(user.session, user);
+                if let Some(old) = server.users.insert(user.session, user)
+                    && old.instance != arrived.instance
+                {
+                    server.forget_surfaces(old.session);
+                }
                 if own_arrived {
                     fetch_pending_avatars(self.platform.as_ref(), server);
                 }
@@ -3330,6 +3334,7 @@ impl Client {
                     self.platform.play_sound(&server.id, sound);
                 }
                 server.users.remove(&session);
+                server.forget_surfaces(session);
                 server.talking.remove(&session);
                 server.legacy_voice.remove(&session);
             }
@@ -4104,25 +4109,28 @@ mod tests {
         let (mut client, _, id) = connected();
         let playout = nuschl_core::audio::AudioPlayout {
             received: 12,
-            concealed_frames: 2,
+            gap_frames: 2,
             buffered_ms: 60,
             target_ms: 60,
             speakers: 1,
             ..Default::default()
         };
-        client.handle(Input::AudioPlayout {
+        client.handle(Input::AudioHealth {
             server: id.clone(),
             generation: 1,
-            playout,
+            health: crate::server::AudioHealth {
+                playout,
+                ..Default::default()
+            },
         });
-        assert_eq!(client.servers[0].audio.playout, playout);
+        assert_eq!(client.servers[0].audio.health.playout, playout);
         // A retired generation cannot report for its successor.
-        client.handle(Input::AudioPlayout {
+        client.handle(Input::AudioHealth {
             server: id,
             generation: 0,
-            playout: nuschl_core::audio::AudioPlayout::default(),
+            health: Default::default(),
         });
-        assert_eq!(client.servers[0].audio.playout, playout);
+        assert_eq!(client.servers[0].audio.health.playout, playout);
     }
 
     fn prepare_link(client: &mut Client, recorder: &Recorder) -> crate::preview::FetchTicket {

@@ -160,12 +160,11 @@ impl Speaker {
                 }
                 Pull::Lost { fec, frames } => {
                     let size = (frames as usize * FRAME).min(MAX_PACKET_SAMPLES);
-                    // Only a SILK or Hybrid packet carries in-band FEC for the
-                    // missing one, and libopus conceals when there is none.
-                    // The TOC's high bit marks CELT-only packets (RFC 6716 3.1).
-                    let recovered = fec
-                        .as_ref()
-                        .is_some_and(|next| next.opus.first().is_some_and(|toc| toc & 0x80 == 0));
+                    // decode_fec also succeeds through concealment when
+                    // the next packet carries no redundant audio.
+                    if fec.is_some() {
+                        self.counters.fec_attempts = self.counters.fec_attempts.saturating_add(1);
+                    }
                     let decoded = self.conceal(budget, |decoder| match fec {
                         Some(next) => decoder.decode_fec(&next.opus, size, scratch),
                         None => decoder.decode(&[], size, scratch),
@@ -173,13 +172,8 @@ impl Speaker {
                     match decoded {
                         Ok(count) => {
                             let frames = (count / FRAME) as u32;
-                            if recovered {
-                                self.counters.recovered_frames =
-                                    self.counters.recovered_frames.saturating_add(frames);
-                            } else {
-                                self.counters.concealed_frames =
-                                    self.counters.concealed_frames.saturating_add(frames);
-                            }
+                            self.counters.gap_frames =
+                                self.counters.gap_frames.saturating_add(frames);
                             self.fade.play(&mut scratch[..2 * count]);
                             self.extend(&scratch[..2 * count]);
                         }
@@ -201,9 +195,9 @@ impl Speaker {
                         && let Ok(count) =
                             self.conceal(budget, |decoder| decoder.decode(&[], FRAME, scratch))
                     {
-                        self.counters.concealed_frames = self
+                        self.counters.gap_frames = self
                             .counters
-                            .concealed_frames
+                            .gap_frames
                             .saturating_add((count / FRAME) as u32);
                         self.fade.fade_out(&mut scratch[..2 * count]);
                         self.extend(&scratch[..2 * count]);
@@ -476,6 +470,7 @@ mod tests {
     fn tone_in_mode(count: usize, amplitude: f32, application: Application) -> Vec<Vec<u8>> {
         let mut encoder = OpusEncoder::new(48_000, 1, application).unwrap();
         encoder.bitrate_bps = 48_000;
+        encoder.use_inband_fec = false;
         let mut packet = [0_u8; MAX_PACKET_BYTES];
         (0..count)
             .map(|index| {
@@ -521,20 +516,18 @@ mod tests {
             (playout.late, playout.duplicate, playout.caught_up),
             (0, 0, 0)
         );
-        // The gap and the fade-out that follows it are concealment; in-band
-        // FEC from the following packet may rebuild part of it instead.
-        assert!(
-            playout.concealed_frames + playout.recovered_frames >= 2,
-            "{playout:?}"
-        );
+        // The encoder has FEC disabled. A successful decode here is
+        // concealment even though the next packet was offered for recovery.
+        assert_eq!(playout.fec_attempts, 1);
+        assert_eq!(playout.gap_frames, 2);
         assert_eq!(playout.decoder_errors, 0);
         assert_eq!(playout.speakers, 1);
         assert!(playout.buffered_ms > 0);
         assert!(playout.target_ms >= 40, "the buffer's minimum target");
         let next = mixer.playout();
         assert_eq!(
-            (next.received, next.concealed_frames + next.recovered_frames),
-            (0, 0),
+            (next.received, next.gap_frames, next.fec_attempts),
+            (0, 0, 0),
             "taking the counters clears them"
         );
     }

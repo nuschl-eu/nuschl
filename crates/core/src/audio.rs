@@ -185,7 +185,7 @@ pub struct AudioDevice {
 }
 
 /// What this device's voice playout did in one two-second window (issue
-/// #17): the packets a buffer refused, the frames it rebuilt, and the delay
+/// #17): the packets a buffer refused, the frames it supplied during gaps, and the delay
 /// it held. The connection's own counters say what the server sent; these say
 /// what this machine made of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,10 +199,10 @@ pub struct AudioPlayout {
     pub duplicate: u32,
     /// Accepted packets dropped to catch up with the target delay.
     pub caught_up: u32,
-    /// 10 ms frames played by concealment because no packet arrived.
-    pub concealed_frames: u32,
-    /// 10 ms frames rebuilt from the following packet's Opus in-band FEC.
-    pub recovered_frames: u32,
+    /// 10 ms frames supplied by recovery or concealment during a gap.
+    pub gap_frames: u32,
+    /// Calls to the Opus decoder requesting in-band forward error correction.
+    pub fec_attempts: u32,
     /// Talkspurts whose audio ran out before the next packet arrived.
     pub dry_talkspurts: u32,
     /// Accepted packets the decoder refused.
@@ -223,8 +223,8 @@ impl AudioPlayout {
         self.late = self.late.saturating_add(other.late);
         self.duplicate = self.duplicate.saturating_add(other.duplicate);
         self.caught_up = self.caught_up.saturating_add(other.caught_up);
-        self.concealed_frames = self.concealed_frames.saturating_add(other.concealed_frames);
-        self.recovered_frames = self.recovered_frames.saturating_add(other.recovered_frames);
+        self.gap_frames = self.gap_frames.saturating_add(other.gap_frames);
+        self.fec_attempts = self.fec_attempts.saturating_add(other.fec_attempts);
         self.dry_talkspurts = self.dry_talkspurts.saturating_add(other.dry_talkspurts);
         self.decoder_errors = self.decoder_errors.saturating_add(other.decoder_errors);
         self.buffered_ms = self.buffered_ms.max(other.buffered_ms);
