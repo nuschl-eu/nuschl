@@ -202,8 +202,8 @@ class DesktopTest:
 
     def click_node(self, node, count=1):
         """Click a control with the pointer, at the centre the accessibility tree gives."""
-        x, y = node.centre()
         time.sleep(max(0.0, self.last_click + self.MULTI_CLICK + 0.1 - time.monotonic()))
+        x, y = node.centre()
         self.xdo("mousemove", "--window", self.window, x, y)
         self.xdo("click", "--repeat", count, "--delay", 100, 1)
         self.last_click = time.monotonic()
@@ -222,9 +222,10 @@ class DesktopTest:
         if text:
             self.xdo("type", "--clearmodifiers", "--delay", 1, "--", text)
 
-    def type_message(self, body):
-        """Type into the composer; Shift+Enter starts a new line (Enter sends)."""
-        self.click_node(self.wait_for("entry", "Message"))
+    def type_message(self, body, *, click=True):
+        """After a conversation switch, exercise keyboard focus directly."""
+        if click:
+            self.click_node(self.wait_for("entry", "Message"))
         self.xdo("key", "ctrl+a")
         for index, line in enumerate(body.split("\n")):
             if index:
@@ -420,7 +421,7 @@ class DesktopTest:
         self.peer.wait(lambda event: event["kind"] == "user" and event["user"]["session"] == session
                        and event["user"]["channel"] == 2)
         body = "DESKTOPHISTORYMARKER\n\n```rust\nlet connected = true;\n```"
-        self.type_message(body)
+        self.type_message(body, click=False)
         self.xdo("key", "Return")
         eventually(lambda: self.has_message(body), "desktop composer lost newlines or failed to save/send")
         sent = self.peer.wait(lambda event: event["kind"] == "text" and event["author"] == "NuschlDesktop")
@@ -504,7 +505,7 @@ class DesktopTest:
         online_label = lambda label: label == "DesktopPeer" or label.startswith("DesktopPeer,")
         self.click_node(self.wait_for("tree item", online_label))
         self.wait_for("list", "Messages with @ DesktopPeer")
-        self.type_message("PRIVATEBEFORERECONNECT")
+        self.type_message("PRIVATEBEFORERECONNECT", click=False)
         self.xdo("key", "Return")
         self.peer.wait(lambda e: e["kind"] == "text" and e["body"] == "PRIVATEBEFORERECONNECT")
         self.peer.close()

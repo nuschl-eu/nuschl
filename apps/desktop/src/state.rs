@@ -980,6 +980,11 @@ impl Desktop {
         }
         self.scroll.scroll_to_bottom();
         self.sync_link_preview(cx);
+        // An open dialog or context menu owns the keyboard.
+        if !self.dialog_open() && self.menu.is_none() {
+            self.composer
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
     }
     /// What only drawing needs of the server at `index`.
     pub fn ui_of(&self, index: usize) -> Option<&ServerUi> {
