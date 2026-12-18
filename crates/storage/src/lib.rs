@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 //! Asynchronous SQLx persistence. Only the storage worker may link this crate.
 
-use nuschl_core::search::{MAX_QUERY_BYTES, Query};
+use nuschl_core::search::{MAX_QUERY_BYTES, Query, fold, fold_name};
 use nuschl_core::{
     ChatMessage, HistoryEntry, HistoryPage, MAX_CONTENT_BYTES, SearchCursor, SearchPage,
     ServerRecord,
@@ -119,8 +119,6 @@ pub enum Error {
     InvalidSearch,
     #[error("expected a sqlite:, postgres:, or postgresql: database URL")]
     UnsupportedDatabase,
-    #[error("the database is {0}; search keeps no accented or Chinese word, so it must be UTF8")]
-    UnsupportedEncoding(String),
     #[error("cannot lock the database: {0}")]
     Lock(String),
 }
@@ -162,7 +160,7 @@ macro_rules! insert {
             .bind(id)
             .bind(&$message.server)
             .bind($author)
-            .bind(indexed(&visible($body)))
+            .bind(fold(&visible($body)))
             .execute(&mut *$transaction)
             .await?;
         sqlx::query($index)
@@ -296,12 +294,6 @@ fn visible(body: &str) -> String {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// A message's text as search stores it, and the name `from:` matches against
-/// (`nuschl_core::search::fold` holds the rule; a query folds the same way).
-fn indexed(body: &str) -> String {
-    nuschl_core::search::fold(body)
 }
 
 fn entry(
@@ -464,15 +456,6 @@ impl History {
                 .acquire_timeout(ACQUIRE_TIMEOUT)
                 .connect(url)
                 .await?;
-            // Search stores its text folded, and a database that is not UTF-8
-            // has no token for an accented or Chinese character: the text
-            // would be saved and never found again.
-            let encoding: String = sqlx::query_scalar("SHOW server_encoding")
-                .fetch_one(&pool)
-                .await?;
-            if encoding != "UTF8" {
-                return Err(Error::UnsupportedEncoding(encoding));
-            }
             sqlx::migrate!("./migrations/postgres").run(&pool).await?;
             Ok(Self {
                 pool: Pool::Postgres(pool),
@@ -557,7 +540,7 @@ impl History {
                 let (author, text) = if deleted_ms.is_some() {
                     (String::new(), String::new())
                 } else {
-                    (indexed(&author), indexed(&visible(&body)))
+                    (fold_name(&author), fold(&visible(&body)))
                 };
                 sqlx::query(INSERT_SEARCH)
                     .bind(id)
@@ -620,7 +603,7 @@ impl History {
                 index,
                 message,
                 message.body.as_str(),
-                indexed(&message.author),
+                fold_name(&message.author),
                 (None, None, None)
             );
             transaction.commit().await?;
@@ -668,7 +651,7 @@ impl History {
                         let author = if deleted_ms.is_some() {
                             String::new()
                         } else {
-                            indexed(&message.author)
+                            fold_name(&message.author)
                         };
                         if deleted_ms.is_some() || current {
                             let body = if deleted_ms.is_some() {
@@ -687,7 +670,7 @@ impl History {
                             .bind(deleted_ms)
                             .execute(&mut *transaction)
                             .await?;
-                            research!(transaction, sqlite, id, indexed(&visible(body)), author);
+                            research!(transaction, sqlite, id, fold(&visible(body)), author);
                         }
                         id
                     }
@@ -695,7 +678,7 @@ impl History {
                         let (body, author) = if record.deleted_ms.is_some() {
                             ("", String::new())
                         } else {
-                            (message.body.as_str(), indexed(&message.author))
+                            (message.body.as_str(), fold_name(&message.author))
                         };
                         insert!(
                             transaction,
@@ -791,8 +774,8 @@ impl History {
                 transaction,
                 sqlite,
                 id,
-                indexed(&visible(body)),
-                indexed(&author)
+                fold(&visible(body)),
+                fold_name(&author)
             );
             transaction.commit().await?;
             Ok(true)
@@ -1460,6 +1443,17 @@ mod tests {
         history.append(&message("folded", "Café", "hello")).await?;
         assert_eq!(find(history, "folded", "from:cafe").await?, ["hello"]);
         assert_eq!(find(history, "folded", "from:café").await?, ["hello"]);
+        history
+            .append(&message("folded", "%Ada", "Zu\u{308}rich hello"))
+            .await?;
+        assert_eq!(
+            find(history, "folded", "from:% hello").await?,
+            ["Zu\u{308}rich hello"]
+        );
+        assert_eq!(
+            find(history, "folded", "zürich").await?,
+            ["Zu\u{308}rich hello"]
+        );
         // Each character is a word of its own, so one finds the message.
         assert_eq!(find(history, "folded", "好 ").await?, ["你好世界"]);
         Ok(())
@@ -1683,27 +1677,28 @@ mod tests {
             .collect();
         history.store_server(&records).await?;
         assert!(history.delete("tombstone", "kept", 2, 300).await?);
-        with_pool!(&history.pool, |pool| {
-            sqlx::query("DELETE FROM message_search")
+        match &history.pool {
+            Pool::Sqlite(pool) => {
+                sqlx::raw_sql(include_str!("../migrations/sqlite/0005_search_folding.sql"))
+                    .execute(pool)
+                    .await?;
+            }
+            Pool::Postgres(pool) => {
+                sqlx::raw_sql(include_str!(
+                    "../migrations/postgres/0005_search_folding.sql"
+                ))
                 .execute(pool)
                 .await?;
-            sqlx::query(
-                "UPDATE search_backfill SET below = (SELECT COALESCE(MAX(id), 0) + 1 FROM messages)",
-            )
-            .execute(pool)
-            .await?;
-            Ok::<(), Error>(())
-        })?;
+            }
+        }
+        assert!(history.backlog().await?);
         while history.backfill().await? {}
         assert_eq!(
             find(history, "tombstone", "from:ada").await?,
             ["kept words"]
         );
-        if let Pool::Sqlite(pool) = &history.pool {
-            sqlx::query("INSERT INTO message_fts (message_fts) VALUES ('rebuild')")
-                .execute(pool)
-                .await?;
-        }
+        assert_eq!(find(history, "tombstone", "kept").await?, ["kept words"]);
+        assert!(find(history, "tombstone", "gone").await?.is_empty());
         Ok(())
     }
 
@@ -1759,7 +1754,7 @@ mod tests {
                     .bind(id)
                     .bind("old")
                     .bind("ada")
-                    .bind(indexed(&visible(&body)))
+                    .bind(fold(&visible(&body)))
                     .execute(pool)
                     .await?;
             }
@@ -1846,35 +1841,6 @@ mod tests {
             .await?;
         assert_eq!(page.messages.len() + older.messages.len(), 151);
         assert_eq!(older.next_before, None);
-        Ok(())
-    }
-
-    /// A database that is not UTF-8 has no token for an accented or Chinese
-    /// character, so the text search stores in it would be saved and never
-    /// found: the connection refuses it instead.
-    #[tokio::test]
-    #[ignore = "needs a throwaway PostgreSQL database"]
-    async fn a_database_that_is_not_utf8_is_refused() -> Result<(), Error> {
-        let url = std::env::var("NUSCHL_TEST_POSTGRES_URL").expect("NUSCHL_TEST_POSTGRES_URL");
-        assert!(
-            url.contains("nuschl_test"),
-            "the throwaway database is named nuschl_test: {url}"
-        );
-        let admin = PgPool::connect(&url).await?;
-        sqlx::query("DROP DATABASE IF EXISTS nuschl_ascii")
-            .execute(&admin)
-            .await?;
-        sqlx::query("CREATE DATABASE nuschl_ascii TEMPLATE template0 ENCODING 'SQL_ASCII'")
-            .execute(&admin)
-            .await?;
-        let ascii = url.replacen("nuschl_test", "nuschl_ascii", 1);
-        assert!(matches!(
-            History::connect(&ascii).await,
-            Err(Error::UnsupportedEncoding(encoding)) if encoding == "SQL_ASCII"
-        ));
-        sqlx::query("DROP DATABASE nuschl_ascii")
-            .execute(&admin)
-            .await?;
         Ok(())
     }
 

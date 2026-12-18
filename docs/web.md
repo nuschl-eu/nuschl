@@ -448,15 +448,16 @@ Stock Murmur silently rate-limits these controls alongside text and Version
 messages. The session retries only the latest desired state at intervals of at
 least 1.1 seconds, with at most five automatic retries. An exhausted retry budget
 produces a notice and keeps capture blocked; a timeout never grants permission.
-The call UI invokes audio gestures before awaiting commands and serializes mute
-and deafen controls until the shared SDK's matching local-intent snapshot arrives.
-A newer gesture cannot silently restore an old capture stream.
+The call UI invokes audio gestures before awaiting commands. A mute or deafen
+click holds both buttons until the voice view changes, the route ends or two
+seconds elapse. The buttons also stay disabled while `state.voice.settling` is
+true. The adapter clears that flag on the server echo or after its retries.
 
 The worker posts `state.voice` as `null` or:
 
 ```text
 {server_id, connection_generation, voice_generation, channel_id,
- joined, muted, deafened, can_transmit}
+ joined, muted, deafened, can_transmit, settling}
 ```
 
 Generations and packet sequences are decimal strings, preserving values beyond

@@ -39,7 +39,7 @@ impl Query {
                     }
                 };
                 rest = after.trim_start();
-                let name = fold(name.trim());
+                let name = fold_name(name.trim());
                 if !name.is_empty() {
                     query.from = Some(name);
                 }
@@ -105,44 +105,50 @@ fn next_word(text: &str) -> (&str, bool, bool, &str) {
 /// with accents folded, and the characters of a script written without spaces
 /// each on their own, with their byte ranges in `text`.
 pub fn tokens(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+    words(text).map(move |range| {
+        let word = fold_name(&text[range.clone()]);
+        (range, word)
+    })
+}
+
+fn words(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut chars = text.char_indices().peekable();
     std::iter::from_fn(move || {
         let (start, first) = chars.find(|(_, c)| c.is_alphanumeric())?;
-        if unspaced(first) {
-            let end = start + first.len_utf8();
-            return Some((start..end, folded(text, start..end)));
-        }
         let mut end = start + first.len_utf8();
+        let single = unspaced(first);
         while let Some(&(index, c)) = chars.peek() {
-            // A separator, or a character that is a word of its own, ends this
-            // word here and starts the next one there.
-            if !c.is_alphanumeric() || unspaced(c) {
-                end = index;
+            if !accent(c) && (single || !c.is_alphanumeric() || unspaced(c)) {
                 break;
             }
             chars.next();
             end = index + c.len_utf8();
         }
-        Some((start..end, folded(text, start..end)))
+        Some(start..end)
     })
 }
 
-/// `text` as full-text storage keeps it: its words, separated by spaces (see
-/// [`tokens`]). Searching folds a query the same way, so the two always agree.
+/// Write the index text in one pass, including runs of single-character words.
 pub fn fold(text: &str) -> String {
-    tokens(text)
-        .map(|(_, token)| token)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(text.len());
+    for range in words(text) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        append_folded(&mut out, &text[range]);
+    }
+    out
 }
 
-/// The folded letters of `text[start..end]`, which holds one word.
-fn folded(text: &str, range: Range<usize>) -> String {
-    let mut folded = String::with_capacity(range.len());
-    for c in text[range].chars() {
-        fold_char(&mut folded, c);
-    }
-    folded
+/// Author filters match literal prefixes, including spaces and punctuation.
+pub fn fold_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    append_folded(&mut out, name);
+    out
+}
+
+fn accent(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036f}')
 }
 
 /// A script that runs words together, so search counts each character as a
@@ -170,46 +176,44 @@ fn unspaced(c: char) -> bool {
     )
 }
 
-/// Append the lowercase base letters of `c`: a message with "Café" is found by
-/// typing "cafe". The table covers the Latin letters with diacritics (Latin-1
-/// and Latin Extended-A, the set `unaccent` folds); other letters are appended
-/// lowercased.
-fn fold_char(out: &mut String, c: char) {
-    out.push_str(match c {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å'
-        | 'Ā' | 'Ă' | 'Ą' => "a",
-        'æ' | 'Æ' => "ae",
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "c",
-        'ď' | 'đ' | 'Ď' | 'Đ' | 'Ð' | 'ð' => "d",
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ'
-        | 'Ė' | 'Ę' | 'Ě' => "e",
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "g",
-        'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' => "h",
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī'
-        | 'Ĭ' | 'Į' | 'İ' => "i",
-        'ĳ' | 'Ĳ' => "ij",
-        'ĵ' | 'Ĵ' => "j",
-        'ķ' | 'Ķ' => "k",
-        'ĺ' | 'ļ' | 'ľ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ł' => "l",
-        'ñ' | 'ń' | 'ņ' | 'ň' | 'Ñ' | 'Ń' | 'Ņ' | 'Ň' => "n",
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø'
-        | 'Ō' | 'Ŏ' | 'Ő' => "o",
-        'œ' | 'Œ' => "oe",
-        'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' => "r",
-        'ś' | 'ŝ' | 'ş' | 'š' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' => "s",
-        'ß' | 'ẞ' => "ss",
-        'ţ' | 'ť' | 'ŧ' | 'Ţ' | 'Ť' | 'Ŧ' => "t",
-        'þ' | 'Þ' => "th",
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ'
-        | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "u",
-        'ŵ' | 'Ŵ' => "w",
-        'ý' | 'ÿ' | 'ŷ' | 'Ý' | 'Ÿ' | 'Ŷ' => "y",
-        'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => "z",
-        other => {
-            out.extend(other.to_lowercase());
-            return;
+/// The combining accents stay in the source range used for highlighting.
+/// Lowercase first so precomposed Latin letters need one mapping apiece.
+fn append_folded(out: &mut String, text: &str) {
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if accent(c) {
+            continue;
         }
-    });
+        out.push_str(match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+            'æ' => "ae",
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+            'ď' | 'đ' | 'ð' => "d",
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+            'ĥ' | 'ħ' => "h",
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+            'ĳ' => "ij",
+            'ĵ' => "j",
+            'ķ' => "k",
+            'ĺ' | 'ļ' | 'ľ' | 'ł' => "l",
+            'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+            'œ' => "oe",
+            'ŕ' | 'ŗ' | 'ř' => "r",
+            'ś' | 'ŝ' | 'ş' | 'š' => "s",
+            'ß' => "ss",
+            'ţ' | 'ť' | 'ŧ' => "t",
+            'þ' => "th",
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+            'ŵ' => "w",
+            'ý' | 'ÿ' | 'ŷ' => "y",
+            'ź' | 'ż' | 'ž' => "z",
+            other => {
+                out.push(other);
+                continue;
+            }
+        });
+    }
 }
 
 /// Where the next page of results starts: after the last result shown,
@@ -267,6 +271,19 @@ mod tests {
         // Punctuation separates tokens and alone is no word.
         assert_eq!(phrases(&Query::parse("foo-bar !!! ")), [vec!["foo", "bar"]]);
         assert!(Query::parse(" \"\" from: ").is_empty());
+    }
+
+    #[test]
+    fn combining_accents_belong_to_the_original_word() {
+        let text = "🍵 Zu\u{308}rich Cafe\u{301}!";
+        assert_eq!(fold(text), fold("Zürich Café"));
+        let hits = Query::parse("zürich cafe").highlights(text);
+        assert_eq!(&text[hits[0].clone()], "Zu\u{308}rich");
+        assert_eq!(&text[hits[1].clone()], "Cafe\u{301}");
+        assert_eq!(
+            Query::parse("from:Zu\u{308}rich"),
+            Query::parse("from:Zürich")
+        );
     }
 
     #[test]

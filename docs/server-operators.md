@@ -264,12 +264,10 @@ For PostgreSQL, `database.type = "postgresql"` supports local provisioning with
 Back up PostgreSQL consistently as well as the filesystem KT keys. Do not infer
 that choosing PostgreSQL backs up server or witness identity material.
 
-The database must be UTF-8; a database that is not (an `initdb` under the C
-locale, without `--encoding=UTF8`, makes `SQL_ASCII`) has no token for an
-accented or Chinese character, so search keeps neither, and the storage worker
-refuses that database at start. Local provisioning sets `--encoding=UTF8`;
-check `SHOW server_encoding` on an external database before pointing Nuschl at
-it, and create it with a UTF-8 encoding if it says `SQL_ASCII`.
+Use UTF-8 for multilingual full-text search. The NixOS module requests UTF-8
+when it initializes a local PostgreSQL cluster. Existing clusters keep their
+encoding. Check it with `SHOW server_encoding`. On `SQL_ASCII`, PostgreSQL's
+text search parser can skip words such as Chinese characters.
 
 Restoring old KT/witness state is not ordinary certificate renewal: published
 append-only checkpoints and client pins can be newer than a backup. Do not reset
