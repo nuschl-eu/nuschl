@@ -264,6 +264,11 @@ For PostgreSQL, `database.type = "postgresql"` supports local provisioning with
 Back up PostgreSQL consistently as well as the filesystem KT keys. Do not infer
 that choosing PostgreSQL backs up server or witness identity material.
 
+Use UTF-8 for multilingual full-text search. The NixOS module requests UTF-8
+when it initializes a local PostgreSQL cluster. Existing clusters keep their
+encoding. Check it with `SHOW server_encoding`. On `SQL_ASCII`, PostgreSQL's
+text search parser can skip words such as Chinese characters.
+
 Restoring old KT/witness state is not ordinary certificate renewal: published
 append-only checkpoints and client pins can be newer than a backup. Do not reset
 keys or roll a witness behind published state merely to silence consistency

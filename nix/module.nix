@@ -660,6 +660,10 @@ in
     };
     services.postgresql = lib.mkIf localPostgres {
       enable = true;
+      # A cluster created under the service's C locale would be SQL_ASCII: it
+      # has no token for an accented or Chinese character, so search would keep
+      # neither. Applies to a new cluster; an existing one keeps its encoding.
+      initdbArgs = [ "--encoding=UTF8" ];
       ensureDatabases = [ "nuschl" ];
       ensureUsers = [
         {
