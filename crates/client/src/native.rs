@@ -2789,14 +2789,9 @@ async fn reply_error(
     let _ = events.send(event).await;
 }
 
-/// What a loss report says when the content queue is full.
-const LOSS_BEHIND: &str = "Chat processing cannot keep up; some messages or changes are missing from this device's history.";
-/// What a loss report says when content processing has stopped.
-const LOSS_STOPPED: &str = "History processing has stopped; some messages or changes are missing from this device's history.";
+const LOSS_BEHIND: &str = "Local history has gaps because the chat queue filled up.";
+const LOSS_STOPPED: &str = "Local history has gaps because history processing stopped.";
 
-/// Report content that never reached local history. The user keeps seeing it
-/// until the notice is dismissed: a later successful save leaves the content
-/// missing.
 async fn report_loss(events: &mpsc::Sender<Event>, error: &mpsc::error::TrySendError<ContentWork>) {
     let what = match error {
         mpsc::error::TrySendError::Full(_) => LOSS_BEHIND,
@@ -3039,7 +3034,7 @@ async fn keep_change(
             retire(storage);
             let _ = events
                 .send(Event::HistoryLoss(format!(
-                    "This device's history did not save a change: {error}"
+                    "A change is missing from local history. {error}"
                 )))
                 .await;
         }
@@ -3154,7 +3149,7 @@ async fn storage_loop<F: Future<Output = Result<Storage, Error>>>(
                             retire(&mut storage);
                             let _ = events
                                 .send(Event::HistoryLoss(format!(
-                                    "This device's history did not save a message: {error}"
+                                    "A message is missing from local history. {error}"
                                 )))
                                 .await;
                         }

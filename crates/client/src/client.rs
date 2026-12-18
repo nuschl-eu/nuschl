@@ -4142,8 +4142,7 @@ mod tests {
     fn a_dropped_message_stays_a_loss_while_history_works_again() {
         let (mut client, _recorder, _id) = connected();
         client.take_updates();
-        let reason = "Chat processing cannot keep up; some messages or changes \
-                      are missing from this device's history.";
+        let reason = "A message is missing from local history.";
         client.handle(Input::HistoryLoss(reason.into()));
         // The loss carries its own update. A later recovery adds its notice to
         // the loss the user still has to see.
