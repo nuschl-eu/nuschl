@@ -2473,6 +2473,7 @@ impl Desktop {
         // conversation opens once the server names it; otherwise the stock
         // path's opens now.
         if let Some(id) = self.client.open_direct(index, session) {
+            self.reveal_channel(index, id);
             self.browse_channel(index, id, window, cx);
         }
         cx.notify();
@@ -3022,6 +3023,7 @@ impl Desktop {
                 .iter()
                 .position(|entry| entry.id == server)
         {
+            self.reveal_channel(index, channel);
             self.browse_channel(index, channel, window, cx);
         }
         if self.selected_indices().is_none() && !self.client.servers.is_empty() {
