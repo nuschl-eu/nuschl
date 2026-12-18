@@ -92,73 +92,81 @@ impl Panel {
     }
 }
 
-/// The loss of the last ten minutes as bars, one row per direction: each bar is
-/// one 20 s bucket, its height and colour the loss of that bucket. Buckets that
-/// hold nothing yet show as a stub, so the strip always reads as ten minutes.
+fn field_label() -> Div {
+    div()
+        .w(px(150.))
+        .flex_shrink_0()
+        .text_color(color(TEXT_MUTED))
+}
+
 fn loss_histogram(loss: &crate::loss::Loss) -> AnyElement {
-    let strip = |ring: &crate::loss::Ring, direction: &'static str| {
-        let bars = ring.bars().collect::<Vec<_>>();
-        let picture = std::iter::repeat_n(None, crate::loss::SLOTS - bars.len())
+    use crate::loss::{Health, Ring, SLOTS};
+    const HEIGHT: f32 = 22.;
+
+    let line = || div().flex().gap_3().items_end();
+    let recent = || div().w(px(72.)).flex_shrink_0().flex().justify_end();
+    let strip = |ring: &Ring, direction: &'static str| {
+        let bars = ring.bars();
+        let picture = std::iter::repeat_n(None, SLOTS - bars.len())
             .chain(bars)
             .map(|percent| {
-                let colour = match percent.map(crate::loss::Health::of) {
-                    None => TEXT_MUTED,
-                    Some(crate::loss::Health::Good) => SUCCESS,
-                    Some(crate::loss::Health::Lossy) => WARNING,
-                    Some(crate::loss::Health::Poor) => DANGER,
+                let colour = match percent.map(Health::of) {
+                    None => BORDER_STRONG,
+                    Some(Health::Good) => SUCCESS,
+                    Some(Health::Lossy) => WARNING,
+                    Some(Health::Poor) => DANGER,
                 };
-                let height = percent.map_or(2., |value| 3. + f32::from(value) * 0.25);
+                let height =
+                    percent.map_or(2., |value| 3. + (HEIGHT - 3.) * f32::from(value) / 100.);
                 div()
-                    .w(px(6.))
+                    .flex_1()
                     .h(px(height))
                     .rounded(px(1.))
                     .bg(color(colour))
             });
-        div()
-            .flex()
-            .items_end()
-            .gap_3()
+        let value = ring
+            .recent()
+            .map_or_else(|| "–".to_owned(), |p| format!("{p}%"));
+        line()
+            .child(field_label().child(text!(direction)))
             .child(
                 div()
-                    .w(px(56.))
-                    .pb(px(2.))
-                    .text_xs()
-                    .text_color(color(TEXT_MUTED))
-                    .child(text!(direction)),
-            )
-            .child(
-                div()
-                    .h(px(28.))
+                    .flex_1()
+                    .mb(px(5.))
+                    .h(px(HEIGHT))
                     .flex()
                     .items_end()
                     .gap(px(2.))
                     .children(picture),
             )
-            .child(
-                div()
-                    .w(px(40.))
-                    .pb(px(2.))
-                    .text_xs()
-                    .text_color(color(TEXT_MUTED))
-                    .child(text!(match ring.recent() {
-                        Some(percent) => format!("{percent}%"),
-                        None => "–".to_string(),
-                    })),
-            )
+            .child(recent().child(text!(value)))
     };
     div()
         .id("loss-histogram")
         .role(Role::Group)
         .aria_label(loss.label())
-        .py(px(6.))
+        .py_2()
+        .border_b_1()
+        .border_color(color(BORDER))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_1()
+        .text_sm()
+        .child(
+            line()
+                .text_xs()
+                .text_color(color(TEXT_MUTED))
+                .child(
+                    field_label()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(text!("Packet loss")),
+                )
+                .child(div().flex_1().child(text!("Last 10 minutes")))
+                .child(recent().child(text!("Last minute"))),
+        )
         .child(strip(&loss.received, "Received"))
         .child(strip(&loss.sent, "Sent"))
-        .child(div().text_xs().text_color(color(TEXT_MUTED)).child(text!(
-            "Last 10 minutes of voice, the newest bucket on the right."
-        )))
         .into_any_element()
 }
 
@@ -170,13 +178,7 @@ fn row(label: &'static str, value: String, index: usize) -> AnyElement {
         .border_b_1()
         .border_color(color(BORDER))
         .text_sm()
-        .child(
-            div()
-                .w(px(150.))
-                .flex_shrink_0()
-                .text_color(color(TEXT_MUTED))
-                .child(text!(label).with_id(("row-label", index))),
-        )
+        .child(field_label().child(text!(label).with_id(("row-label", index))))
         .child(
             div()
                 .flex_1()
@@ -505,6 +507,9 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                     7,
                 ));
             }
+            if let Some(loss) = this.ui_of(*server).and_then(|ui| ui.loss.as_ref()) {
+                rows.push(loss_histogram(loss));
+            }
             if let Some(limits) = &view.limits {
                 rows.push(row(
                     "Message limit",
@@ -551,10 +556,6 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                 let bitrate = crate::bitrate::place_line(&bitrate);
                 rows.push(row("Voice bitrate", bitrate, 12));
             }
-            let histogram = match this.ui_of(*server).and_then(|ui| ui.loss.as_ref()) {
-                Some(loss) => div().px_6().child(loss_histogram(loss)).into_any_element(),
-                None => div().into_any_element(),
-            };
             (
                 "Connection".into(),
                 560.,
@@ -563,7 +564,6 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                     .pb_6()
                     .flex()
                     .flex_col()
-                    .child(histogram)
                     .children(rows)
                     .into_any_element(),
             )
