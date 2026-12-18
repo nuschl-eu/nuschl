@@ -600,9 +600,14 @@ fn skip_columns(text: &str, columns: usize) -> String {
 
 fn draw_status(frame: &mut Frame, app: &App, note_area: Rect, state_area: Rect) {
     let now = crate::app::monotonic_ms();
-    if let Some(note) = app.notes.back().filter(|note| {
-        now.saturating_sub(note.at_ms) < if note.warning { NOTE_MS * 4 } else { NOTE_MS }
-    }) {
+    if let Some(note) = app
+        .notes
+        .back()
+        .filter(|note| {
+            now.saturating_sub(note.at_ms) < if note.warning { NOTE_MS * 4 } else { NOTE_MS }
+        })
+        .or(app.history_loss.as_ref())
+    {
         let style = if note.warning {
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
         } else {
