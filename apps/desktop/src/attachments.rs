@@ -373,21 +373,72 @@ pub fn settle(
 }
 
 /// Write `bytes` to `path`, in the staging folder, for the transfer worker to
-/// offer. Copies that earlier runs left there over a day ago, after their
-/// offers ended, go.
+/// offer.
 pub fn stage(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let folder = path.parent().ok_or("no staging folder")?;
     nuschl_session::layout::create_private_dir(folder)
         .and_then(|()| std::fs::write(path, bytes))
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    let old = SystemTime::now() - crate::transfer::OFFER_LIFETIME - Duration::from_secs(3600);
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let modified = entry.metadata().and_then(|metadata| metadata.modified());
-        if modified.is_ok_and(|modified| modified < old) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Allow an hour between staging an image and starting the offer.
+const STALE_AFTER: Duration =
+    crate::transfer::OFFER_LIFETIME.saturating_add(Duration::from_secs(3600));
+const ENTRIES_PER_START: usize = 20_000;
+
+#[derive(Default)]
+pub struct Reaped {
+    pub copies: usize,
+    pub bytes: u64,
+}
+
+fn stale(modified: std::io::Result<SystemTime>, now: SystemTime) -> bool {
+    modified
+        .ok()
+        .and_then(|time| now.duration_since(time).ok())
+        .is_some_and(|age| age > STALE_AFTER)
+}
+
+/// Scan a bounded number of entries at startup. Staged copies use the
+/// process ID and attachment ID as their file name.
+pub fn reap(folder: &Path) -> std::io::Result<Reaped> {
+    let mut reaped = Reaped::default();
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(std::io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(reaped),
+        Err(error) => return Err(error),
     }
-    Ok(())
+    let now = SystemTime::now();
+    let entries = std::fs::read_dir(folder)?;
+    for entry in entries.take(ENTRIES_PER_START) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some((pid, id)) = name.to_str().and_then(|s| s.split_once('-')) else {
+            continue;
+        };
+        if ![pid, id]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        // DirEntry::metadata reads the link itself for symlinks.
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || !stale(metadata.modified(), now) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_err() {
+            continue;
+        }
+        reaped.copies += 1;
+        reaped.bytes = reaped.bytes.saturating_add(metadata.len());
+    }
+    Ok(reaped)
 }
 
 /// Read an attached image, refusing one that has grown past the limit.
@@ -832,6 +883,59 @@ mod tests {
         drop(offered);
         assert!(!staged.exists());
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn cleanup_requires_a_known_age_past_the_margin() {
+        let now = SystemTime::now();
+        assert!(!stale(Err(std::io::ErrorKind::Unsupported.into()), now));
+        assert!(!stale(Ok(now + Duration::from_secs(1)), now));
+        assert!(!stale(Ok(now - STALE_AFTER), now));
+        assert!(stale(Ok(now - STALE_AFTER - Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn startup_removes_only_expired_staged_files() {
+        let directory = nuschl_testkit::temp_dir();
+        let offers = directory.path().join("offers");
+        std::fs::create_dir_all(&offers).unwrap();
+        let crashed =
+            SystemTime::now() - crate::transfer::OFFER_LIFETIME - Duration::from_secs(2 * 3600);
+        let stale = offers.join("1-1");
+        std::fs::write(&stale, b"left behind").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(crashed)
+            .unwrap();
+        let unrelated = offers.join("1-notes");
+        std::fs::hard_link(&stale, &unrelated).unwrap();
+        let live = offers.join("1-2");
+        std::fs::write(&live, b"staged now").unwrap();
+        std::fs::create_dir(offers.join("nested")).unwrap();
+        #[cfg(unix)]
+        let link = offers.join("1-3");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+            let alias = directory.path().join("alias");
+            std::os::unix::fs::symlink(&offers, &alias).unwrap();
+            assert!(reap(&alias).is_err());
+        }
+
+        let reaped = reap(&offers).unwrap();
+        assert_eq!(reaped.copies, 1);
+        assert_eq!(reaped.bytes, b"left behind".len() as u64);
+        assert!(!stale.exists());
+        assert!(live.exists());
+        assert!(unrelated.exists());
+        assert!(offers.join("nested").is_dir());
+        assert_eq!(reap(&offers).unwrap().copies, 0);
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+
+        assert_eq!(reap(&directory.path().join("missing")).unwrap().copies, 0);
     }
 
     #[test]
