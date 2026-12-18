@@ -19,7 +19,7 @@ mod keys;
 mod media;
 mod turn;
 pub use media::{Media, MediaEvent, MediaOptions, Purpose, Reason, Route};
-pub use nuschl_stream_quality::{Kind as VideoKind, Quality};
+pub use nuschl_stream_quality::{Kind as VideoKind, Quality, video_payload_rate};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 type Socket = WebSocketStream<TlsStream<TcpStream>>;

@@ -118,8 +118,7 @@ impl Render for Desktop {
         }
         self.ease_voice_toggles(window, cx);
         crate::acl_editor::follow_jump(self, window, cx);
-        // Which dialog the last frame showed (see dialogs::modal).
-        self.modal_seen.set(self.modal_shown.take());
+        self.begin_dialog_frame();
         let line = self
             .composer
             .read(cx)
@@ -789,7 +788,7 @@ fn sidebar(
                     .child(icon("ear", 14., color(TEXT_FAINT)))
                     .child(
                         div().truncate().child(
-                            text!(names::display_name(user, &this.settings).to_string())
+                            text!(names::display_name(user, &this.settings))
                                 .with_id(("listener-name", session as usize)),
                         ),
                     )
@@ -1052,6 +1051,7 @@ fn sidebar(
                     cx,
                 )),
         )
+        .children(crate::integrations::cards(this, server_index, cx))
         .when_some(
             crate::voice::card(this, voice_places, window, cx),
             |sidebar, card| sidebar.child(card),
@@ -1459,7 +1459,7 @@ fn user_row(
     let talking = server.talking.contains(&session);
     let muted = user.muted || user.self_muted || user.suppressed;
     let deafened = user.deafened || user.self_deafened;
-    let name = names::display_name(user, &this.settings).to_string();
+    let name = names::display_name(user, &this.settings);
     let full_name = names::full_name(user, &this.settings);
     // The name they were befriended under, when it is no longer theirs.
     let friend = this
@@ -1729,7 +1729,7 @@ fn user_panel(
         .own_session
         .and_then(|session| server.users.get(&session));
     let name = own
-        .map(|user| user.name.clone())
+        .map(|user| nuschl_core::text::clean_name(&user.name))
         .unwrap_or_else(|| server.bookmark.username.clone());
     let projected = crate::voice::projected(&this.client, server, this.push_muted);
     let talking = projected.speaking();
@@ -3070,7 +3070,7 @@ fn entry_label(
             let mut text = if let Some(link) = invitation_url(message).and_then(guest_link)
                 && let Some(index) = this.client.server_index(&server.id)
             {
-                let who = if message.outgoing { "You" } else { name };
+                let who = if message.outgoing { "You" } else { &name };
                 let ended = this
                     .client
                     .call_ended(index, &channel.target, &link.url(), message);
@@ -3574,7 +3574,7 @@ fn video_call_card(
     let position = source.position();
     let ended = matches!(source, CallCardSource::Message(_, message)
         if this.client.call_ended(index, target, &url, message));
-    let title = call_card_title(who, link.host(), ended);
+    let title = call_card_title(&nuschl_core::text::clean_name(who), link.host(), ended);
     let actions = if ended {
         None
     } else {
@@ -3746,7 +3746,7 @@ fn message_row(
         .as_ref()
         .is_some_and(|editing| editing.serial == message.serial);
     let serial = message.serial;
-    let name = names::author_name(&message.author, author, &this.settings).to_string();
+    let name = names::author_name(&message.author, author, &this.settings);
     let card = crate::transfer::card(this, server, channel, index, cx).or_else(|| {
         let link = invitation_url(message).and_then(guest_link)?;
         let server_index = this.client.server_index(&server.id)?;
@@ -3994,7 +3994,7 @@ fn tombstone_row(
         "Message deleted"
     };
     let when = format!("Deleted {}", crate::state::local_time(deletion.at_ms));
-    let name = names::author_name(&message.author, author, &this.settings).to_string();
+    let name = names::author_name(&message.author, author, &this.settings);
     div()
         .id(("message", index))
         .flex()

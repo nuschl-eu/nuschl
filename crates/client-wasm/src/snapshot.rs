@@ -167,7 +167,7 @@ fn server_views<'a>(servers: impl Iterator<Item = (usize, &'a ServerState)>) -> 
                 .map(|user| UserView {
                     session: user.session,
                     instance: user.instance.to_string(),
-                    name: user.name.clone(),
+                    name: nuschl_core::text::clean_name(&user.name),
                     channel: user.channel,
                     self_mute: user.self_muted || user.muted || user.suppressed,
                     self_deaf: user.self_deafened || user.deafened,
@@ -470,7 +470,7 @@ pub fn timeline(client: &nuschl_client::Client) -> Option<TimelineView> {
                 Some(VideoCallView {
                     sender: call.sender,
                     link: call.link.clone(),
-                    author: server.users.get(&call.sender)?.name.clone(),
+                    author: nuschl_core::text::clean_name(&server.users.get(&call.sender)?.name),
                 })
             })
             .collect(),
@@ -483,7 +483,7 @@ pub fn timeline(client: &nuschl_client::Client) -> Option<TimelineView> {
                 revision: message.revision,
                 content_token: None,
                 content_failed: false,
-                author: message.author.clone(),
+                author: nuschl_core::text::clean_name(&message.author),
                 at_ms: message.observed_at_ms,
                 outgoing: message.outgoing,
                 status: message.status.label(),

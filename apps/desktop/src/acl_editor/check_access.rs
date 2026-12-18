@@ -82,17 +82,20 @@ fn why(reason: Reason, allowed: bool, tree: &HashMap<u32, acl::Node>, view: &Ser
 /// account the client knows; `except` are left out.
 pub(super) fn choices(view: &ServerView, draft: &AclDraft, except: &[Who]) -> Vec<Choice> {
     // Everyone and the groups first, then every account the client knows.
-    let mut accounts: Vec<(u32, String)> = view
-        .registered_users
-        .iter()
-        .flatten()
-        .filter_map(|account| Some((account.user_id, account.name.clone()?)))
-        .chain(
-            view.users
-                .values()
-                .filter_map(|user| Some((user.user_id?, user.name.clone()))),
-        )
-        .collect();
+    let mut accounts: Vec<(u32, String)> =
+        view.registered_users
+            .iter()
+            .flatten()
+            .filter_map(|account| {
+                Some((
+                    account.user_id,
+                    nuschl_core::text::clean_name(account.name.as_deref()?),
+                ))
+            })
+            .chain(view.users.values().filter_map(|user| {
+                Some((user.user_id?, nuschl_core::text::clean_name(&user.name)))
+            }))
+            .collect();
     accounts.sort_by(|a, b| {
         a.1.to_lowercase()
             .cmp(&b.1.to_lowercase())

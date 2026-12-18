@@ -202,6 +202,8 @@ pub enum Update {
     OwnMessage,
     /// Something arrived out of sight that deserves a notification.
     Notify(Notification),
+    /// Open this page: a link a bot sent in answer to a card's web control.
+    Link(String),
     /// The Nuschl extension was negotiated (the server's policy, e.g. its
     /// minimum version, is in the server's state).
     Negotiated { server: String },
@@ -278,10 +280,13 @@ pub enum SendError {
 }
 
 mod call;
+mod integration;
 mod plugin;
 mod share;
 pub(crate) use call::EndedCall;
 pub use call::{Call, MAX_CALLS, OwnCall};
+pub(crate) use integration::Kit;
+pub use integration::{MAX_SURFACES, ReceivedSurface};
 pub use plugin::{
     MAX_PLUGIN_QUEUE, MAX_PLUGIN_QUEUE_BYTES, MAX_PLUGIN_RECEIVERS, PluginDataEvent,
     ReceivedPluginData,
@@ -651,6 +656,7 @@ impl Client {
                 server.certificate = None;
                 server.dismiss_notice();
                 server.calls.clear();
+                server.clear_surfaces();
                 // It joins the channel you were last in there.
                 let id = server.id.clone();
                 self.forget_plugin_data(&id);
@@ -752,6 +758,7 @@ impl Client {
         }
         server.users.clear();
         server.calls.clear();
+        server.clear_surfaces();
         server.talking.clear();
         server.transport = None;
         server.audio_status = "Audio disconnected".into();
@@ -1744,7 +1751,7 @@ impl Client {
     }
 
     fn stock_direct(&mut self, index: usize, peer: &User) -> u32 {
-        let name = names::display_name(peer, &self.preferences).to_string();
+        let name = names::display_name(peer, &self.preferences);
         self.servers[index].stock_direct_view(peer, &name)
     }
 
@@ -1753,7 +1760,7 @@ impl Client {
         let Some(user_id) = peer.user_id.filter(|_| server.durable_directs_with(peer)) else {
             return false;
         };
-        let name = names::display_name(peer, &self.preferences).to_string();
+        let name = names::display_name(peer, &self.preferences);
         if let Some(id) = server.direct_with(user_id) {
             let channel = server.direct_view(id, &name, Some(peer.clone()));
             self.updates.push(Update::Browse {
@@ -2313,6 +2320,7 @@ impl Client {
                     }
                     server.users.clear();
                     server.calls.clear();
+                    server.clear_surfaces();
                     server.talking.clear();
                     server.transport = None;
                     server.permissions.clear();
@@ -2613,12 +2621,12 @@ impl Client {
                 let name = peer
                     .as_ref()
                     .map(|peer| names::display_name(peer, &self.preferences))
-                    .unwrap_or("Direct message");
-                server.received_direct(name, target.clone(), peer.clone(), storage_key.clone())
+                    .unwrap_or_else(|| "Direct message".into());
+                server.received_direct(&name, target.clone(), peer.clone(), storage_key.clone())
             } else if let TextTarget::DirectConversation(id) = target {
                 // A durable direct conversation, perhaps new.
                 let name = match &peer {
-                    Some(peer) => names::display_name(peer, &self.preferences).to_string(),
+                    Some(peer) => names::display_name(peer, &self.preferences),
                     None if message.outgoing => server
                         .directs
                         .get(&id)
@@ -2665,7 +2673,7 @@ impl Client {
             if !shown && (direct || in_voice || mentioned) {
                 let name = &message.message.author;
                 let author = names::author(name, server.users.values(), peer.as_ref());
-                let author = names::author_name(name, author, &self.preferences).to_string();
+                let author = names::author_name(name, author, &self.preferences);
                 let preview = preview(&text);
                 self.updates.push(Update::Notify(Notification {
                     key: format!("{}:{}", server.id, channel.id),
@@ -3051,7 +3059,7 @@ impl Client {
                     .find(|channel| channel.target == TextTarget::Channel(update.id))
                 {
                     channel.instance = update.instance;
-                    channel.name = update.name;
+                    channel.set_channel_name(update.name);
                     channel.parent = update.parent;
                     channel.position = update.position;
                     channel.topic = "Channel chat · select Join voice to move here".into();
@@ -3283,7 +3291,11 @@ impl Client {
                         .get(&user.session)
                         .is_none_or(|own| own.instance == 0);
                 let arrived = user.clone();
-                server.users.insert(user.session, user);
+                if let Some(old) = server.users.insert(user.session, user)
+                    && old.instance != arrived.instance
+                {
+                    server.forget_surfaces(old.session);
+                }
                 if own_arrived {
                     fetch_pending_avatars(self.platform.as_ref(), server);
                 }
@@ -3319,6 +3331,7 @@ impl Client {
                     self.platform.play_sound(&server.id, sound);
                 }
                 server.users.remove(&session);
+                server.forget_surfaces(session);
                 server.talking.remove(&session);
                 server.legacy_voice.remove(&session);
             }
@@ -3397,7 +3410,7 @@ impl Client {
         let peer = server.online(direct.user_id).cloned();
         let name = peer
             .as_ref()
-            .map(|peer| names::display_name(peer, &self.preferences).to_string())
+            .map(|peer| names::display_name(peer, &self.preferences))
             .unwrap_or_else(|| direct.name.clone());
         server.directs.insert(id, direct);
         let channel = server.direct_view(id, &name, peer);
@@ -3427,7 +3440,7 @@ impl Client {
                 let peer = server.online(direct.user_id).cloned();
                 let name = peer
                     .as_ref()
-                    .map(|peer| names::display_name(peer, &self.preferences).to_string())
+                    .map(|peer| names::display_name(peer, &self.preferences))
                     .unwrap_or_else(|| {
                         if direct.name.is_empty() {
                             "Deleted user".into()
@@ -3465,7 +3478,7 @@ impl Client {
         for name in &path {
             match server.channels.iter().find(|channel| {
                 channel.parent == Some(current)
-                    && channel.name == *name
+                    && channel.channel_name() == name
                     && matches!(channel.target, TextTarget::Channel(_))
             }) {
                 Some(channel) => current = channel.id,
@@ -5621,7 +5634,7 @@ mod tests {
             vec![bookmark],
             Preferences::default(),
         );
-        client.servers[0].pending_channel = vec!["Two".into()];
+        client.servers[0].pending_channel = vec!["Tw\u{202e}o".into()];
         client.connect(0, None, true);
         let server = |event| Input::Server {
             server: id.clone(),
@@ -5631,9 +5644,12 @@ mod tests {
         client.handle(server(ServerEvent::Channel(Channel {
             id: 2,
             parent: Some(0),
-            name: "Two".into(),
+            name: "Tw\u{202e}o".into(),
             ..Default::default()
         })));
+        let view = client.servers[0].channel_view(2).unwrap();
+        assert_eq!(view.name, "Tw o");
+        assert_eq!(client.servers[0].channel_path(2).unwrap(), ["Tw\u{202e}o"]);
         client.handle(server(ServerEvent::Connected { session: 1 }));
         assert!(
             recorder

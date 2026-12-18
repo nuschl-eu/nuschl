@@ -39,7 +39,7 @@ const FOCUSED: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 /// "Ada (you), talking, muted": a person and their state, in words.
 pub fn person_label(client: &Client, server: &ServerState, user: &User) -> String {
-    let mut label = clean(names::display_name(user, &client.preferences));
+    let mut label = clean(&names::display_name(user, &client.preferences));
     let mut states = Vec::new();
     if server.own_session == Some(user.session) {
         states.push("you");
@@ -148,7 +148,7 @@ pub fn row_text(app: &App, row: &Row) -> String {
 fn header(app: &App, server: &ServerState, message: &Message, peer: Option<&User>) -> String {
     let author = names::author(&message.author, server.users.values(), peer);
     let author = names::author_name(&message.author, author, &app.client.preferences);
-    let mut text = format!("{} {}", app.time(message.observed_at_ms), clean(author));
+    let mut text = format!("{} {}", app.time(message.observed_at_ms), clean(&author));
     if message.edited_ms.is_some() && message.deleted.is_none() {
         text.push_str(" (edited)");
     }

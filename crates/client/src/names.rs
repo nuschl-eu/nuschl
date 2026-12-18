@@ -4,6 +4,7 @@
 //! real name stays available beside it. Friends, also kept by certificate
 //! hash, are told apart from everyone else.
 use crate::model::{Activity, User};
+use nuschl_core::text::clean_name;
 use std::collections::BTreeMap;
 
 /// Nicknames and friends by certificate hash: the client's own
@@ -44,18 +45,20 @@ impl Names for Preferences {
 }
 
 /// The name to show for a user: your nickname for them, else their own.
-pub fn display_name<'a>(user: &'a User, names: &'a (impl Names + ?Sized)) -> &'a str {
-    names
-        .nickname(user.certificate_hash.as_deref())
-        .unwrap_or(&user.name)
+pub fn display_name(user: &User, names: &(impl Names + ?Sized)) -> String {
+    clean_name(
+        names
+            .nickname(user.certificate_hash.as_deref())
+            .unwrap_or(&user.name),
+    )
 }
 
 /// "Nickname (real name)" while a nickname is shown, else the name: for
 /// tooltips and screen readers.
 pub fn full_name(user: &User, names: &(impl Names + ?Sized)) -> String {
     match names.nickname(user.certificate_hash.as_deref()) {
-        Some(nickname) => format!("{nickname} ({})", user.name),
-        None => user.name.clone(),
+        Some(nickname) => format!("{} ({})", clean_name(nickname), clean_name(&user.name)),
+        None => clean_name(&user.name),
     }
 }
 
@@ -71,12 +74,8 @@ pub fn author<'a>(
 }
 
 /// A message author's shown name (see [`author`]).
-pub fn author_name<'a>(
-    name: &'a str,
-    author: Option<&'a User>,
-    names: &'a (impl Names + ?Sized),
-) -> &'a str {
-    author.map_or(name, |user| display_name(user, names))
+pub fn author_name(name: &str, author: Option<&User>, names: &(impl Names + ?Sized)) -> String {
+    author.map_or_else(|| clean_name(name), |user| display_name(user, names))
 }
 
 /// An activity line with your nicknames in place of the names it gives.
@@ -95,7 +94,7 @@ pub fn activity_text(activity: &Activity, names: &(impl Names + ?Sized)) -> Stri
         }
     }
     out.push_str(&text[at..]);
-    out
+    clean_name(&out)
 }
 
 /// Whether an activity line is about a friend.
@@ -131,6 +130,22 @@ mod tests {
             certificate_hash: hash.map(Into::into),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn identical_labels_keep_distinct_author_lookups() {
+        let users = [
+            user("Ada Lovelace", Some("aa")),
+            user("Ada\u{202e}Lovelace", Some("bb")),
+        ];
+        let mut names = Preferences::default();
+        assert_eq!(display_name(&users[1], &names), "Ada Lovelace");
+        names.nicknames.insert("aa".into(), "Countess".into());
+        let raw = "Ada\u{202e}Lovelace";
+        let matched = author(raw, &users, None).unwrap();
+        assert_eq!(matched.certificate_hash.as_deref(), Some("bb"));
+        assert_eq!(author_name(raw, Some(matched), &names), "Ada Lovelace");
+        assert_eq!(author_name(raw, None, &names), "Ada Lovelace");
     }
 
     #[test]

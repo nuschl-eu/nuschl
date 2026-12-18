@@ -1,40 +1,28 @@
 // SPDX-License-Identifier: EUPL-1.2
 //! Text that arrives from a server, cleaned for display.
 
-/// `text` as a name to show: every character that shows no glyph of its own
-/// becomes a space, and the spaces around the name go. A name that shows
-/// nothing at all becomes an empty name, so the callers that name an unnamed
-/// user keep working.
+/// A single-line label. Preserve joiners used in emoji and connected scripts.
+/// Protocol lookups and edits use the original name.
 pub fn clean_name(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    for character in text.chars() {
-        let shown = match shows(character) {
-            true => character,
-            false => ' ',
-        };
-        // What shows nothing becomes one space, however much of it there is.
-        if shown != ' ' || !clean.ends_with(' ') {
-            clean.push(shown);
+    let mut label = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_control()
+            || c.is_whitespace()
+            || matches!(c,
+            '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' |
+            '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        {
+            space = !label.is_empty();
+        } else {
+            if space {
+                label.push(' ');
+                space = false;
+            }
+            label.push(c);
         }
     }
-    clean.trim().to_string()
-}
-
-/// Whether `character` shows a glyph in a name: no control character, no line
-/// or paragraph separator, and nothing invisible of its own.
-fn shows(character: char) -> bool {
-    !character.is_control()
-        && !matches!(character, '\u{2028}' | '\u{2029}')
-        && !invisible(character)
-}
-
-/// Whether `character` takes no room of its own: the zero-width spaces and
-/// joiners, the marks that steer a bidirectional run, and the byte-order mark.
-pub fn invisible(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
-    )
+    label
 }
 
 #[cfg(test)]
@@ -42,7 +30,14 @@ mod tests {
     use super::clean_name;
 
     #[test]
-    fn a_name_shows_its_own_glyphs_and_a_space_where_a_character_has_none() {
+    fn labels_keep_emoji_and_joining_controls() {
+        for name in ["👩‍💻", "می\u{200c}خواهم", "क्\u{200d}ष"] {
+            assert_eq!(clean_name(name), name);
+        }
+    }
+
+    #[test]
+    fn labels_fit_one_line_and_keep_their_reading_order() {
         assert_eq!(clean_name("Ada"), "Ada");
         assert_eq!(clean_name("אֲדָה"), "אֲדָה");
         assert_eq!(clean_name("∂a"), "∂a");

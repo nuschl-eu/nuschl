@@ -9,7 +9,7 @@ use crate::{
 use nuschl_core::audio::SILENT_OPUS;
 use nuschl_ipc::musicbot::{Ducker, Unavailable, speech_threshold};
 use nuschl_legacy_html::escape_html;
-use nuschl_protocol::voice::VoicePacket;
+use nuschl_protocol::{plugin::Payload, voice::VoicePacket};
 use nuschl_session::{
     config::{Profile, ServerBookmark},
     connection::{
@@ -125,7 +125,7 @@ pub async fn run(bot: Arc<Bot>, index: usize) {
 
 /// Server state the bot follows.
 #[derive(Default)]
-struct View {
+pub(crate) struct View {
     channels: HashMap<u32, Channel>,
     users: HashMap<u32, User>,
     own: Option<u32>,
@@ -141,19 +141,22 @@ impl View {
             .map(|user| user.channel)
     }
 
-    fn listeners(&self) -> usize {
-        let Some(channel) = self.own_channel() else {
-            return 0;
-        };
+    /// Every connected listener hears the room once, including subscriptions.
+    fn listener_sessions(&self) -> impl Iterator<Item = (u32, u64)> {
+        let channel = self.own_channel();
         self.users
             .values()
-            .filter(|user| {
+            .filter(move |user| {
                 Some(user.session) != self.own
-                    && (user.channel == channel || user.listening.contains(&channel))
+                    && channel.is_some_and(|id| user.channel == id || user.listening.contains(&id))
                     && !user.deafened
                     && !user.self_deafened
             })
-            .count()
+            .map(|user| (user.session, user.instance))
+    }
+
+    fn listeners(&self) -> usize {
+        self.listener_sessions().count()
     }
 
     /// The channel at `path` below the root (the channel without a parent).
@@ -259,14 +262,16 @@ async fn session(bot: &Arc<Bot>, index: usize, detector: &mut impl Detector) -> 
     let mut running = tokio::spawn(connection::run(options, receiver, events_sender));
     let _abort_on_exit = AbortSession(running.abort_handle());
     let mut attached = connection.player.subscribe();
+    let mut changes = bot.changes.subscribe();
     let mut view = View::default();
+    let mut cards = crate::integration::Cards::default();
     let mut subscription: Option<Subscription> = None;
     let mut sequence = 0u64;
     let mut completed = false;
     let result = async {
     loop {
         let wanted = (view.own.is_some()
-            && view.listeners() > 0
+            && view.listener_sessions().next().is_some()
             && bitrate_for_bandwidth(bot.config.audio.bitrate, view.max_bandwidth) > 0)
             .then(|| *attached.borrow());
         if subscription.as_ref().map(|s| s.player) != wanted {
@@ -325,7 +330,7 @@ async fn session(bot: &Arc<Bot>, index: usize, detector: &mut impl Detector) -> 
                     detector.forget(*session).await.map_err(unavailable)?;
                 }
                 let previous_bandwidth = view.max_bandwidth;
-                handle(bot, index, &commands, &mut view, event);
+                handle(bot, index, &commands, &mut view, &mut cards, event);
                 if view.max_bandwidth != previous_bandwidth
                     && let Some(subscription) = &subscription
                 {
@@ -338,13 +343,20 @@ async fn session(bot: &Arc<Bot>, index: usize, detector: &mut impl Detector) -> 
                     return Ok(());
                 }
             }
-            packet = next_packet(&mut subscription) => match packet {
-                Ok(packet) => voice(&commands, &mut sequence, packet.opus.clone(), packet.end),
-                // A slow connection drops what it could not send in time.
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => subscription = None,
+            _ = changes.changed() => {}
+            _ = cards.retry_due() => {}
+            packet = next_packet(&mut subscription) => {
+                match packet {
+                    Ok(packet) => voice(&commands, &mut sequence, packet.opus.clone(), packet.end),
+                    // A slow connection skips ahead to live audio.
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => subscription = None,
+                }
+                continue;
             },
         }
+        let player = *attached.borrow();
+        cards.sync(player, &bot.players[player], view.listener_sessions(), &commands);
     }
     }.await;
     if !completed {
@@ -430,6 +442,25 @@ async fn next_packet(
     }
 }
 
+/// Answers a card's web control with the user's own page link, in one message to
+/// that session: the link carries a token minted for them.
+fn web_link(bot: &Bot, index: usize, commands: &mpsc::Sender<Command>, user: &User, key: u32) {
+    let Some(link) = page_link(bot, index, user, false) else {
+        return;
+    };
+    let Ok(data) = nuschl_core::integration::encode_link(key, &link) else {
+        return;
+    };
+    let Ok(payload) = Payload::new(nuschl_core::integration::KIT_LINK_DATA_ID.into(), data) else {
+        return;
+    };
+    let _ = commands.try_send(Command::PluginData {
+        request: 0,
+        receivers: vec![(user.session, user.instance)],
+        payload,
+    });
+}
+
 /// Sends a voice packet; when the session is busy, the packet is dropped
 /// rather than delayed.
 fn voice(commands: &mpsc::Sender<Command>, sequence: &mut u64, opus: Vec<u8>, end: bool) {
@@ -450,6 +481,7 @@ fn handle(
     index: usize,
     commands: &mpsc::Sender<Command>,
     view: &mut View,
+    cards: &mut crate::integration::Cards,
     event: SessionEvent,
 ) {
     let config = &bot.config.channels[index];
@@ -483,6 +515,8 @@ fn handle(
                 config.host,
                 config.port
             );
+            // Our card's presses arrive as plugin data.
+            let _ = commands.try_send(Command::AcceptPluginData(true));
             let url = escape_html(&format!(
                 "{}/",
                 bot.config.web.public_url.trim_end_matches('/')
@@ -526,6 +560,28 @@ fn handle(
                 }
             }
         }
+        SessionEvent::PluginData(data)
+            if data.payload.data_id() == nuschl_core::integration::KIT_ACTION_DATA_ID =>
+        {
+            let Ok(action) = nuschl_core::integration::Action::decode(data.payload.data()) else {
+                return;
+            };
+            let sender = (data.sender, data.sender_instance);
+            let pressed = {
+                let player = bot.connections[index].player.borrow();
+                cards.press(*player, &bot.players[*player], sender, action)
+            };
+            if let Some(crate::integration::Pressed::Web) = pressed
+                && let Some(user) = view.users.get(&data.sender)
+                && user.instance == data.sender_instance
+            {
+                web_link(bot, index, commands, user, action.key);
+            }
+        }
+        SessionEvent::PluginDataAdmission {
+            request,
+            result: Err(reason),
+        } => cards.refused(request, reason),
         SessionEvent::Text(text) if !text.outgoing => answer(bot, index, commands, text),
         SessionEvent::PermissionDenied(reason) => {
             // Typically: the bot may not enter its channel, or not speak there.
@@ -534,6 +590,25 @@ fn handle(
         }
         SessionEvent::Notice(notice) => tracing::info!("{}: {notice}", config.name),
         _ => {}
+    }
+}
+
+/// Both the card and the chat command use the same personal link.
+fn page_link(bot: &Bot, index: usize, user: &User, renew: bool) -> Option<String> {
+    let owner = Owner {
+        server: bot.connections[index].server.clone(),
+        name: user.name.clone(),
+        certificate: user.certificate_hash.clone(),
+    };
+    match bot.tokens.issue(owner, renew) {
+        Ok(token) => Some(format!(
+            "{}/u/{token}/",
+            bot.config.web.public_url.trim_end_matches('/')
+        )),
+        Err(error) => {
+            tracing::error!("cannot save the links: {error}");
+            None
+        }
     }
 }
 
@@ -546,17 +621,8 @@ fn answer(bot: &Arc<Bot>, index: usize, commands: &mpsc::Sender<Command>, text: 
     }
     let renew = words.next() == Some("new");
     let Some(peer) = text.peer else { return };
-    let owner = Owner {
-        server: bot.connections[index].server.clone(),
-        name: peer.name.clone(),
-        certificate: peer.certificate_hash.clone(),
-    };
-    let body = match bot.tokens.issue(owner, renew) {
-        Ok(token) => {
-            let link = format!(
-                "{}/u/{token}/",
-                bot.config.web.public_url.trim_end_matches('/')
-            );
+    let body = match page_link(bot, index, &peer, renew) {
+        Some(link) => {
             if peer.certificate_hash.is_some() {
                 format!(
                     "Your link to the music queue: {link} (keep it to yourself; \"!web new\" replaces it)"
@@ -565,10 +631,7 @@ fn answer(bot: &Arc<Bot>, index: usize, commands: &mpsc::Sender<Command>, text: 
                 format!("Your link to the music queue: {link} (keep it to yourself)")
             }
         }
-        Err(error) => {
-            tracing::error!("cannot save the links: {error}");
-            "Sorry, I cannot make a link right now.".to_owned()
-        }
+        None => "Sorry, I cannot make a link right now.".to_owned(),
     };
     let _ = commands.try_send(Command::SendText {
         target: TextTarget::Direct(peer.session),
@@ -823,6 +886,7 @@ certificate_sha256 = "{pin}"
                 state_directory: directory.into(),
                 web_assets: None,
                 codec_worker: PathBuf::from("/nonexistent/nuschl-musicbot-codec-worker"),
+                preload: None,
                 libraries: Arc::new(Vec::new()),
                 players,
                 connections,
@@ -832,8 +896,34 @@ certificate_sha256 = "{pin}"
                 covers: crate::covers::CoverCache::disabled(),
                 adding: None,
                 rating_revision: std::sync::atomic::AtomicU64::new(0),
+                playlists: crate::playlists::Playlists::load(directory.join("playlists.json"), &[])
+                    .unwrap(),
+                pseudonyms: crate::import::Pseudonyms::load(directory).unwrap(),
                 config,
             })
+        }
+
+        #[test]
+        fn the_page_reply_echoes_the_press_key_to_one_listener() {
+            use nuschl_core::integration::{KIT_LINK_DATA_ID, decode_link};
+            let directory = tempfile::tempdir().unwrap();
+            let bot = bot(directory.path(), 64738, &"a".repeat(64));
+            let (commands, mut queue) = mpsc::channel(1);
+            let mut listener = user(2, 5);
+            listener.instance = 22;
+            listener.name = "Listener".into();
+            web_link(&bot, 0, &commands, &listener, 37);
+            let Command::PluginData {
+                receivers, payload, ..
+            } = queue.try_recv().unwrap()
+            else {
+                panic!("expected a private page reply");
+            };
+            assert_eq!(receivers, [(2, 22)]);
+            assert_eq!(payload.data_id(), KIT_LINK_DATA_ID);
+            let (key, url) = decode_link(payload.data()).unwrap();
+            assert_eq!(key, 37);
+            assert!(url.starts_with("http://127.0.0.1:8474/u/"));
         }
 
         /// Fails every heard packet as told; counts what it was asked.

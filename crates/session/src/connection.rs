@@ -79,6 +79,19 @@ const MAX_BLOB_REQUEST: usize = 64;
 /// Delayed UI actions are small; bulk targets need explicit fresh actions.
 pub const MAX_ACTION_TARGETS: usize = 128;
 
+/// The reserved plugin-data IDs of the client's own UI protocols: the call card
+/// and the integration kit, in each direction. Every other reserved ID stays
+/// outside the generic plugin-data API.
+fn ui_data(id: &str) -> bool {
+    [
+        nuschl_core::call::CARD_DATA_ID,
+        nuschl_core::integration::KIT_DATA_ID,
+        nuschl_core::integration::KIT_ACTION_DATA_ID,
+        nuschl_core::integration::KIT_LINK_DATA_ID,
+    ]
+    .contains(&id)
+}
+
 // Known protocol types are not necessarily implemented by this client. In
 // particular knock/1 needs a native consumer before we negotiate typed notices;
 // stock-compatible admission notices remain available without that capability.
@@ -967,28 +980,15 @@ fn nuschl_event(frame: &ControlFrame) -> Result<Option<NuschlEvent>, Error> {
             {
                 return Err(invalid());
             }
-            let mut event = event;
-            if let Some(author) = &mut event
-                .message
-                .as_mut()
-                .and_then(|message| message.author.as_mut())
-            {
-                author.name = nuschl_core::text::clean_name(&author.name);
-            }
             NuschlEvent::Chat(event)
         }
         kind::HISTORY_PAGE => {
-            let mut page: v1::HistoryPage = decode(frame)?;
+            let page: v1::HistoryPage = decode(frame)?;
             if !id(&page.conversation)
                 || page.messages.len() > nuschl::MAX_PAGE_MESSAGES
                 || !page.messages.iter().all(nuschl::valid_message)
             {
                 return Err(invalid());
-            }
-            for message in &mut page.messages {
-                if let Some(author) = &mut message.author {
-                    author.name = nuschl_core::text::clean_name(&author.name);
-                }
             }
             NuschlEvent::Page(page)
         }
@@ -1010,7 +1010,7 @@ fn nuschl_event(frame: &ControlFrame) -> Result<Option<NuschlEvent>, Error> {
         kind::DIRECT_OPENED => {
             let mut opened: v1::DirectOpened = decode(frame)?;
             if let Some(direct) = &mut opened.direct {
-                direct.name = shown_name(std::mem::take(&mut direct.name), nuschl::MAX_NAME_BYTES);
+                direct.name = bounded(std::mem::take(&mut direct.name), nuschl::MAX_NAME_BYTES);
             }
             NuschlEvent::DirectOpened(opened)
         }
@@ -1018,7 +1018,7 @@ fn nuschl_event(frame: &ControlFrame) -> Result<Option<NuschlEvent>, Error> {
             let mut list: v1::DirectList = decode(frame)?;
             list.directs.truncate(nuschl::MAX_DIRECTS);
             for direct in &mut list.directs {
-                direct.name = shown_name(std::mem::take(&mut direct.name), nuschl::MAX_NAME_BYTES);
+                direct.name = bounded(std::mem::take(&mut direct.name), nuschl::MAX_NAME_BYTES);
             }
             NuschlEvent::DirectList(list)
         }
@@ -2267,7 +2267,7 @@ impl State {
         if self.encrypted_server() {
             return Err(Refusal::EndToEnd);
         }
-        if payload.is_reserved() && payload.data_id() != nuschl_core::call::CARD_DATA_ID {
+        if payload.is_reserved() && !ui_data(payload.data_id()) {
             return Err(Refusal::Reserved);
         }
         // Servers before Mumble 1.4 do not relay it (API_v_1_x_x.cpp).
@@ -2317,9 +2317,9 @@ impl State {
     /// for it, we are logged in and the server is not end to end; then
     /// budgeted, bounded before it is decoded, and surfaced with its sender's
     /// identity as known right now, without waiting for the event channel.
-    /// Nothing here interprets the bytes. Of the reserved namespace only call
-    /// cards are surfaced, for the client's own call feature. Nothing in it can
-    /// end the connection.
+    /// Nothing here interprets the bytes. Of the reserved namespace, call
+    /// cards and integration surfaces reach the client; the client's own
+    /// features read them. Nothing in it can end the connection.
     fn plugin_data(&mut self, frame: &ControlFrame, events: &mpsc::Sender<SessionEvent>) {
         if !self.accept_plugin_data || self.own_session.is_none() || self.encrypted_server() {
             return;
@@ -2337,9 +2337,8 @@ impl State {
         let Ok(message) = plugin::PluginData::decode(&frame.payload, MAX_RECEIVED_RECEIVERS) else {
             return dropped();
         };
-        if message.payload.is_reserved()
-            && message.payload.data_id() != nuschl_core::call::CARD_DATA_ID
-        {
+        // The client reads the reserved IDs of the UI protocols it ships.
+        if message.payload.is_reserved() && !ui_data(message.payload.data_id()) {
             return;
         }
         // Stock clients ignore data without a sender they know; one sent to
@@ -3811,7 +3810,7 @@ impl State {
                                     v1::Direct {
                                         conversation: id.to_vec(),
                                         user_id: author.user_id,
-                                        name: nuschl_core::text::clean_name(&author.name),
+                                        name: author.name,
                                         account: author.account,
                                         ..Default::default()
                                     },
@@ -4276,7 +4275,7 @@ impl State {
                     channel.parent = Some(parent);
                 }
                 if let Some(name) = update.name {
-                    channel.name = shown_name(name, 512);
+                    channel.name = bounded(name, 512);
                 }
                 if let Some(hash) = &update.description_hash {
                     channel.set_description_hash(hash);
@@ -4671,7 +4670,7 @@ impl State {
                             .take(100_000)
                             .map(|user| RegisteredUser {
                                 user_id: user.user_id,
-                                name: user.name.map(|name| shown_name(name, 512)),
+                                name: user.name.map(|name| bounded(name, 512)),
                                 last_seen: user.last_seen.map(|text| bounded(text, 64)),
                                 last_channel: user.last_channel,
                             })
@@ -4691,7 +4690,7 @@ impl State {
                             .map(|ban| Ban {
                                 address: ban.address,
                                 mask: ban.mask,
-                                name: ban.name.map(|text| shown_name(text, 512)),
+                                name: ban.name.map(|text| bounded(text, 512)),
                                 hash: ban.hash.map(|text| bounded(text, 128)),
                                 reason: ban.reason.map(|text| bounded(text, 1024)),
                                 start: ban.start.map(|text| bounded(text, 64)),
@@ -4806,7 +4805,7 @@ impl State {
                             .zip(query.names)
                             .filter(|(id, _)| *id != u32::MAX)
                             .take(4096)
-                            .map(|(id, name)| (id, shown_name(name, 512)))
+                            .map(|(id, name)| (id, bounded(name, 512)))
                             .collect(),
                     ),
                 )
@@ -4862,7 +4861,7 @@ impl State {
         let held = self.blob_bytes - previous.blob_bytes();
         let mut over_budget = false;
         if let Some(name) = update.name {
-            user.name = shown_name(name, 512);
+            user.name = bounded(name, 512);
         }
         if let Some(id) = update.user_id {
             user.user_id = Some(id);
@@ -5143,11 +5142,6 @@ fn format_address(address: &[u8]) -> Option<String> {
     })
 }
 
-/// A name from the server, cleaned for display and bounded like other text.
-fn shown_name(text: String, limit: usize) -> String {
-    bounded(nuschl_core::text::clean_name(&text), limit)
-}
-
 fn bounded(mut text: String, limit: usize) -> String {
     if text.len() > limit {
         let mut end = limit;
@@ -5336,13 +5330,6 @@ pub mod fuzzing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_from_the_server_arrives_cleaned_and_bounded() {
-        assert_eq!(shown_name("Ada\u{7}Lovelace".into(), 512), "Ada Lovelace");
-        assert_eq!(shown_name("Ada\u{202E}ecalp".into(), 512), "Ada ecalp");
-        assert_eq!(shown_name("ada".repeat(200), 10), "adaadaadaa");
-    }
 
     #[tokio::test]
     async fn text_send_policy_counts_utf16_and_html_total_before_any_wire_or_echo() {
@@ -8755,23 +8742,28 @@ mod plugin_data_tests {
     }
 
     #[tokio::test]
-    async fn call_cards_are_the_reserved_data_sent_and_surfaced() {
+    async fn ui_protocols_are_the_reserved_data_sent_and_surfaced() {
         let (tx, mut rx) = mpsc::channel(64);
         let mut state = connected();
-        let card = nuschl_core::call::CARD_DATA_ID;
-        state
-            .command(send(1, vec![(2, 22)], card), &tx)
-            .await
-            .unwrap();
-        assert_eq!(admissions(&drain(&mut rx)), [(1, Ok(()))]);
-        assert_eq!(state.outbound.len(), 1);
-        state
-            .handle(incoming(Some(2), Some(card), Some(b"x".as_slice())), &tx)
-            .await
-            .unwrap();
-        let received = received(drain(&mut rx));
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].payload, payload(card, b"x"));
+        for (request, data_id) in [
+            (1, nuschl_core::call::CARD_DATA_ID),
+            (2, nuschl_core::integration::KIT_DATA_ID),
+            (3, nuschl_core::integration::KIT_ACTION_DATA_ID),
+            (4, nuschl_core::integration::KIT_LINK_DATA_ID),
+        ] {
+            state
+                .command(send(request, vec![(2, 22)], data_id), &tx)
+                .await
+                .unwrap();
+            assert_eq!(admissions(&drain(&mut rx)), [(request, Ok(()))]);
+            state
+                .handle(incoming(Some(2), Some(data_id), Some(b"x".as_slice())), &tx)
+                .await
+                .unwrap();
+            let received = received(drain(&mut rx));
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].payload, payload(data_id, b"x"));
+        }
     }
 
     #[tokio::test]

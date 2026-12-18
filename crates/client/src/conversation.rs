@@ -24,6 +24,8 @@ pub struct ConversationState {
     pub id: u32,
     pub parent: Option<u32>,
     pub name: String,
+    /// Original channel name when display formatting changes it.
+    pub original_name: Option<String>,
     pub topic: String,
     pub position: i32,
     pub target: TextTarget,
@@ -92,6 +94,7 @@ impl ConversationState {
             id: 0,
             parent: None,
             name: "Root".into(),
+            original_name: None,
             topic: "Connect to load channels and users".into(),
             position: 0,
             target: TextTarget::Channel(0),
@@ -115,22 +118,32 @@ impl ConversationState {
 
     /// A channel's conversation.
     pub fn channel(id: u32, parent: Option<u32>, name: String, position: i32) -> Self {
-        Self {
+        let mut channel = Self {
             id,
             parent,
-            name,
             position,
             target: TextTarget::Channel(id),
             storage_key: id.to_string(),
             ..Self::root()
-        }
+        };
+        channel.set_channel_name(name);
+        channel
+    }
+
+    pub(crate) fn set_channel_name(&mut self, name: String) {
+        self.name = nuschl_core::text::clean_name(&name);
+        self.original_name = (self.name != name).then_some(name);
+    }
+
+    pub fn channel_name(&self) -> &str {
+        self.original_name.as_deref().unwrap_or(&self.name)
     }
 
     /// A direct conversation shown as `@ name`, with id `id`.
     pub fn direct(id: u32, name: &str, target: TextTarget, storage_key: String) -> Self {
         Self {
             id,
-            name: format!("@ {name}"),
+            name: format!("@ {}", nuschl_core::text::clean_name(name)),
             topic: "Private conversation".into(),
             position: i32::MAX,
             target,
