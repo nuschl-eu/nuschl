@@ -112,10 +112,10 @@ const PALETTE_Y_64X64: [u16; 1] = [32450];
 const PALETTE_UV: [u16; 1] = [32461];
 
 /// One tile of skipped 64 × 64 blocks predicted from DC.
-fn grey_tile(sequence: &Sequence, header: &FrameHeader) -> Vec<u8> {
+fn grey_tile(sequence: &Sequence, header: &FrameHeader, rows: u16) -> Vec<u8> {
     assert!(sequence.width.is_multiple_of(64) && sequence.height.is_multiple_of(64));
     let mut symbols = Symbols::new();
-    for row in 0..sequence.height / 64 {
+    for row in 0..rows {
         for column in 0..sequence.width / 64 {
             let (above, left) = (row > 0, column > 0);
             symbols.write(0, &PARTITION_W64); // PARTITION_NONE
@@ -147,6 +147,10 @@ impl Backend for Grey {
     type Input = ();
     type Error = Infallible;
 
+    fn tile_size_bytes(&self) -> Option<u8> {
+        Some(4)
+    }
+
     fn encode(&mut self, _: &(), frame: &Frame<'_>) -> Result<Vec<u8>, Infallible> {
         let mut header = frame.header.clone();
         header.tx_mode_select = false;
@@ -155,7 +159,18 @@ impl Backend for Grey {
         if header.key {
             unit.extend(frame.sequence.obu());
         }
-        unit.extend(header.obu(frame.sequence, Some(&grey_tile(frame.sequence, &header))));
+        let tile = |rows| grey_tile(frame.sequence, &header, rows);
+        let tiles = if let Some([first, second]) = frame.sequence.tile_rows() {
+            let first = tile(first);
+            let mut group = vec![0]; // One group covers both tiles.
+            group.extend((first.len() as u32 - 1).to_le_bytes());
+            group.extend(first);
+            group.extend(tile(second));
+            group
+        } else {
+            tile(frame.sequence.height / 64)
+        };
+        unit.extend(header.obu(frame.sequence, Some(&tiles)));
         Ok(unit)
     }
 }
@@ -248,4 +263,31 @@ fn dav1d_decodes_single_layer_and_two_layer_streams() {
     let units = stream(config(128, 64, Layering::L1T2, false), 10, 99);
     assert_eq!(decode(&units, 0).len(), 10);
     assert_eq!(decode(&units, 1).len(), 5);
+}
+
+#[test]
+fn a_live_rate_increase_starts_a_decodable_two_row_sequence() {
+    // Three superblock rows split into two and one. The second tile starts
+    // with its own entropy context.
+    let mut encoder = Encoder::new(Grey, config(192, 192, Layering::L1T3, true)).unwrap();
+    let mut units = Vec::new();
+    for frame in 0..8 {
+        match frame {
+            2 => encoder.set_limits(120, 100_000_000),
+            4 => encoder.set_limits(30, 1_000_000),
+            6 => encoder.set_limits(120, 100_000_000),
+            _ => {}
+        }
+        let encoded = encoder
+            .encode(&(), Duration::from_millis(frame * 9))
+            .unwrap()
+            .unwrap();
+        assert_eq!(encoded.keyframe, matches!(frame, 0 | 2));
+        if frame >= 2 {
+            assert!(encoder.sequence.high_tier);
+            assert_eq!(encoder.sequence.tile_rows(), Some([2, 1]));
+        }
+        units.push((encoded.temporal_id, encoded.data));
+    }
+    assert_eq!(decode(&units, 0), vec![(192, 192); 8]);
 }

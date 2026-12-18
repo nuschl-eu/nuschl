@@ -54,6 +54,11 @@ pub trait Backend {
     /// frame it cannot send with a keyframe.
     const DISCARDS: bool = true;
 
+    /// The driver's tile size field width when it supports two tile rows.
+    fn tile_size_bytes(&self) -> Option<u8> {
+        None
+    }
+
     /// Codes `input` with the frame's quantizer, reference and refreshed slots,
     /// and returns the temporal unit: the temporal delimiter, the sequence header
     /// before a keyframe, and the frame. With `DISCARDS`, the encoder may code
@@ -114,13 +119,14 @@ pub struct Encoder<B> {
 impl<B: Backend> Encoder<B> {
     /// `None` when the picture needs more than one tile.
     pub fn new(backend: B, config: Config) -> Option<Self> {
-        let sequence = Sequence::new(
+        let mut sequence = Sequence::new(
             config.width,
             config.height,
             config.fps,
             config.layering.layers(),
             config.screen,
         )?;
+        sequence.expand(config.fps, config.bitrate, backend.tile_size_bytes());
         Some(Self {
             backend,
             sequence,
@@ -160,9 +166,17 @@ impl<B: Backend> Encoder<B> {
         self
     }
 
-    /// Applies to the next frame; the stream continues without a keyframe.
     pub fn set_bitrate(&mut self, bitrate: u32) {
+        self.set_limits(self.sequence.max_fps, bitrate);
+    }
+
+    /// A new sequence header starts on a keyframe. Changes within the current
+    /// level, tier and tile layout take effect on the next ordinary frame.
+    pub fn set_limits(&mut self, fps: u16, bitrate: u32) {
         self.rate.set_bitrate(bitrate);
+        self.keyframe |= self
+            .sequence
+            .expand(fps, bitrate, self.backend.tile_size_bytes());
     }
 
     pub fn backend(&self) -> &B {

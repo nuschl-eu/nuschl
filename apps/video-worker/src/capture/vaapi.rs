@@ -367,6 +367,19 @@ fn timing_probe(
     gst::PadProbeReturn::Ok
 }
 
+/// The AV1 level has to cover the full negotiated cadence, including
+/// fractional rates. Variable-rate sources can reach the capture limit.
+fn encoder_fps(format: &gst::StructureRef, limit: u16) -> u16 {
+    format
+        .get::<gst::Fraction>("framerate")
+        .ok()
+        .filter(|rate| rate.numer() > 0 && rate.denom() > 0)
+        .map_or(limit, |rate| {
+            let fps = (rate.numer() as u32).div_ceil(rate.denom() as u32);
+            fps.min(u32::from(limit)) as u16
+        })
+}
+
 fn cadence_caps(source: &gst::Caps, fps: u16) -> gst::Caps {
     let mut caps = source.clone();
     if let Some(format) = caps.make_mut().structure_mut(0) {
@@ -556,12 +569,6 @@ fn write_frames(
             .caps()
             .and_then(|caps| caps.structure(0))
             .ok_or("missing NV12 format")?;
-        let fps = format
-            .get::<gst::Fraction>("framerate")
-            .ok()
-            .map_or(30, |rate| {
-                (rate.numer() / rate.denom().max(1)).clamp(1, 120)
-            });
         let (width, height) = dimensions(format)?;
         if scale.size.is_some_and(|wanted| wanted != (width, height))
             || width.min(height) > control.limits().height
@@ -590,7 +597,7 @@ fn write_frames(
             source,
             width,
             height,
-            fps: u16::try_from(fps)?.min(limits.fps),
+            fps: encoder_fps(format, limits.fps),
             bitrate: limits.bitrate,
         };
         settings.frame_bytes()?;
@@ -605,7 +612,7 @@ fn write_frames(
         let Some((_, encoder)) = &mut current else {
             continue;
         };
-        encoder.set_bitrate(settings.bitrate);
+        encoder.set_limits(settings.fps, settings.bitrate);
         if key {
             encoder.request_keyframe();
         }
@@ -677,6 +684,13 @@ mod tests {
         let reduced =
             "video/x-raw(memory:DMABuf),format=DMA_DRM,width=3440,height=1440,framerate=15/1"
                 .parse::<gst::Caps>()?;
+        let format = source.structure(0).unwrap();
+        assert_eq!(encoder_fps(format, 120), 60);
+        assert_eq!(encoder_fps(format, 15), 15);
+        assert_eq!(
+            encoder_fps(&gst::Structure::new_empty("video/x-raw"), 100),
+            100
+        );
         assert_eq!(cadence_caps(&source, 15), reduced);
         assert_eq!(cadence_caps(&source, 60), source);
         Ok(())

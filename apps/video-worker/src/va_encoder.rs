@@ -39,6 +39,7 @@ pub struct VaEncoder<D = ()> {
     height: u16,
     coded: EncCodedBuffer,
     coded_bytes: usize,
+    tile_size_bytes: Option<u8>,
     /// Reconstructed frames, each with the id of the frame it holds.
     reconstructed: Vec<(Option<u64>, Surface<()>)>,
     input: PhantomData<D>,
@@ -49,6 +50,21 @@ impl<D: SurfaceMemoryDescriptor> VaEncoder<D> {
     /// `device`.
     pub fn open(device: &Path, width: u16, height: u16) -> Result<Self, Error> {
         let display = Display::open_drm_display(device)?;
+        // VAConfigAttribValEncAV1Ext2 gives the size field in bits 0..2
+        // and the maximum tile count minus one in bits 7..20.
+        let mut caps = [attribute(VAConfigAttribType::VAConfigAttribEncAV1Ext2, 0)];
+        let tile_size_bytes = display
+            .get_config_attributes(
+                VAProfile::VAProfileAV1Profile0,
+                VAEntrypoint::VAEntrypointEncSlice,
+                &mut caps,
+            )
+            .ok()
+            .and_then(|()| {
+                let value = caps[0].value;
+                (value != cros_libva::VA_ATTRIB_NOT_SUPPORTED && (value >> 7) & 0x1fff != 0)
+                    .then_some((value & 3) as u8 + 1)
+            });
         let config = display.create_config(
             vec![
                 attribute(
@@ -81,6 +97,7 @@ impl<D: SurfaceMemoryDescriptor> VaEncoder<D> {
             height,
             coded,
             coded_bytes,
+            tile_size_bytes,
             reconstructed: Vec::new(),
             input: PhantomData,
         })
@@ -241,6 +258,10 @@ impl<D: SurfaceMemoryDescriptor> Backend for VaEncoder<D> {
     type Input = Surface<D>;
     type Error = Error;
 
+    fn tile_size_bytes(&self) -> Option<u8> {
+        self.tile_size_bytes
+    }
+
     fn encode(&mut self, input: &Surface<D>, frame: &Frame<'_>) -> Result<Vec<u8>, Error> {
         let (sequence, header) = (frame.sequence, frame.header);
         if (sequence.width, sequence.height) != (self.width, self.height) {
@@ -258,8 +279,17 @@ impl<D: SurfaceMemoryDescriptor> Backend for VaEncoder<D> {
                 false, false, false, false, false, false, false, false, true, false, false, false,
                 true, false, 0, true, true, false,
             );
-            let parameters =
-                EncSequenceParameterBufferAV1::new(0, sequence.level, 0, 0, 0, 1, 0, &fields, 7);
+            let parameters = EncSequenceParameterBufferAV1::new(
+                0,
+                sequence.level,
+                u8::from(sequence.high_tier),
+                0,
+                0,
+                1,
+                0,
+                &fields,
+                7,
+            );
             picture.add_buffer(
                 self.context
                     .create_buffer(BufferType::EncSequenceParameter(EncSequenceParameter::AV1(
@@ -303,7 +333,14 @@ impl<D: SurfaceMemoryDescriptor> Backend for VaEncoder<D> {
         let mut columns = [0; 63];
         let mut rows = [0; 63];
         columns[0] = self.width.div_ceil(64) - 1;
-        rows[0] = self.height.div_ceil(64) - 1;
+        let tile_rows = if let Some([first, second]) = sequence.tile_rows() {
+            rows[0] = first - 1;
+            rows[1] = second - 1;
+            2
+        } else {
+            rows[0] = self.height.div_ceil(64) - 1;
+            1
+        };
         let [vertical, horizontal, u, v] = header.loop_filter;
         let parameters = EncPictureParameterBufferAV1::new(
             self.width - 1,
@@ -347,7 +384,7 @@ impl<D: SurfaceMemoryDescriptor> Backend for VaEncoder<D> {
                 [0; 8],
             ),
             1,
-            1,
+            tile_rows,
             columns,
             rows,
             0,
@@ -372,7 +409,7 @@ impl<D: SurfaceMemoryDescriptor> Backend for VaEncoder<D> {
             EncPictureParameter::AV1(parameters),
         ))?);
         picture.add_buffer(self.context.create_buffer(BufferType::EncSliceParameter(
-            EncSliceParameter::AV1(EncTileGroupBufferAV1::new(0, 0)),
+            EncSliceParameter::AV1(EncTileGroupBufferAV1::new(0, tile_rows - 1)),
         ))?);
         let picture = picture
             .begin()?

@@ -458,8 +458,11 @@ Owner rule (2026-11-18):
   (`nuschl-video-encode`) codes them over VA-API in constant-quantizer mode.
   Its rate controller picks each frame's quantizer from the sizes of earlier
   frames, applies a bitrate change on the next frame and drops frames under a
-  tight budget; a still picture is refined step by step. Keyframes come on
-  request only. Screens send L1T3 and cameras L1T1, each frame with the
+  tight budget. A still picture is refined step by step. The VA-API encoder
+  starts a keyframe on request and when the AV1 level, tier or tile layout
+  changes. It tracks peak capture cadence and bitrate for each picture size.
+  Above 60 fps it uses two tile rows when the driver supports them.
+  Screens send L1T3 and cameras L1T1, each frame with the
   Dependency Descriptor the SFU picks layers by.
 - **Software AV1 encoder (#558).** Where no GPU encodes AV1, the encoder core
   codes the captured I420 pictures with libaom in real-time mode
