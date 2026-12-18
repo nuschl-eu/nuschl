@@ -76,7 +76,7 @@ async fn native_call_switches_paths_and_sources() {
     let mut over_sfu = false;
     let mut sender_direct = false;
     let mut receiver_direct = false;
-    let mut requested_keyframe = false;
+    let mut last_request: Option<tokio::time::Instant> = None;
     let mut outage = None;
     let mut sender_relayed = false;
     let mut receiver_relayed = false;
@@ -97,7 +97,9 @@ async fn native_call_switches_paths_and_sources() {
                     MediaEvent::SourceReady { .. } => ready = true,
                     MediaEvent::Route(Route::Direct) => sender_direct = true,
                     MediaEvent::Route(Route::Sfu(_)) if sender_direct => sender_relayed = true,
-                    MediaEvent::SourceKeyframeRequired { .. } if requested_keyframe && outage.is_none() => {
+                    MediaEvent::SourceKeyframeRequired { purpose: Purpose::Camera }
+                        if last_request.is_some() && outage.is_none() =>
+                    {
                         // Drop packets after the direct leg delivered the viewer's request.
                         publisher.lose_direct().await;
                         outage = Some(tokio::time::Instant::now());
@@ -116,9 +118,13 @@ async fn native_call_switches_paths_and_sources() {
                             assert!(!contiguous);
                             resumed = true;
                         }
-                        if sender_direct && receiver_direct && !requested_keyframe {
+                        // PLI travels over UDP. Repeat the request while waiting
+                        // for feedback, just as a viewer waiting for a keyframe does.
+                        if sender_direct && receiver_direct && outage.is_none()
+                            && last_request.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+                        {
                             viewer.request_keyframe(Purpose::Camera).unwrap();
-                            requested_keyframe = true;
+                            last_request = Some(tokio::time::Instant::now());
                         }
                         if !sender_direct {
                             over_sfu = true;
@@ -133,7 +139,7 @@ async fn native_call_switches_paths_and_sources() {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("direct recovery did not complete; SFU={over_sfu}, sender={sender_direct}, receiver={receiver_direct}, keyframe request={requested_keyframe}, outage={outage:?}, sender fell back={sender_relayed}, receiver fell back={receiver_relayed}, resumed={resumed}"));
+    .unwrap_or_else(|_| panic!("direct recovery did not complete; SFU={over_sfu}, sender={sender_direct}, receiver={receiver_direct}, last keyframe request={last_request:?}, outage={outage:?}, sender fell back={sender_relayed}, receiver fell back={receiver_relayed}, resumed={resumed}"));
     assert!(over_sfu);
     eprintln!(
         "SFU resumed with both endpoints reporting fallback after {:?}",
