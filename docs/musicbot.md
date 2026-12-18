@@ -13,7 +13,9 @@ browsers. People control what plays on a web page; they get their link by writin
   the bot cannot play. Plain Subsonic servers get a salted password token and send
   the original file, or always a transcoded one when `transcode` is set.
   Use HTTPS for libraries on another machine. Local libraries also accept HTTP
-  on a loopback address.
+  on a loopback address. A reply is read up to 16 MiB; each name, title, album,
+  genre and error it carries is cut to 512 bytes and each id to 256, so one
+  field cannot take the whole reply into the page, the saved queue or the log.
 - **Browsing.** The web page browses each library much like Navidrome's own: album
   lists (recently added, recently played, most played, random, by name, starred)
   with covers, the artist index, an artist's albums, an album's songs, and
