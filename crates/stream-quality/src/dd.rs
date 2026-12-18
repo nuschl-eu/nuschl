@@ -1014,6 +1014,15 @@ impl Selector {
                 meanwhile: self.meanwhile,
                 ..Self::default()
             };
+        } else if !frame.late
+            && self
+                .since
+                .is_some_and(|since| usize::from(frame.number.wrapping_sub(since)) >= HISTORY)
+        {
+            // Once the reorder window has passed the switch, every late frame
+            // belongs to the current target. Retire the 16-bit boundary before
+            // its age reaches half the number space.
+            self.since = None;
         }
     }
 
@@ -1599,6 +1608,28 @@ mod tests {
         let mut rest = descriptor[..3].to_vec();
         rest[0] &= 0x7f;
         rest
+    }
+
+    #[test]
+    fn only_drops_since_the_switch_break_the_current_chain() {
+        let mut layers = Layers::default();
+        let mut selector = Selector::default();
+        selector.want(Some((0, 0)));
+        let mut key = |number| {
+            layers
+                .packet(&l2t2_key(0, number, true), 1, 0, Duration::ZERO)
+                .expect("key")
+        };
+        // A late key picture from before the switch arrives across the wrap.
+        assert_eq!(selector.forward(&key(0), 3000, false), Some(true));
+        let late = key(u16::MAX);
+        assert!(late.late);
+        selector.dropped(&late);
+        assert_eq!(selector.current(), Some(0));
+        assert_eq!(selector.forward(&late, 0, false), None);
+        // A dropped picture in the second half of the same cycle is current.
+        selector.dropped(&key(32_769));
+        assert!(selector.waiting());
     }
 
     #[test]

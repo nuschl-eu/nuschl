@@ -404,6 +404,29 @@ fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
+/// TCP and UDP have separate port pools. With port zero, let TCP pick
+/// another port if its first choice is already in use for UDP.
+fn bind_pair(
+    requested: SocketAddr,
+    mut listener: TcpListener,
+) -> Result<(TcpListener, UdpSocket, SocketAddr), StartError> {
+    let mut retries = if requested.port() == 0 { 8 } else { 0 };
+    loop {
+        let address = listener.local_addr()?;
+        match bind_udp(address) {
+            Ok(socket) => return Ok((listener, socket, address)),
+            Err(error) if retries > 0 && error.kind() == io::ErrorKind::AddrInUse => {
+                retries -= 1;
+                listener = bind_tcp(requested).map_err(|source| StartError::Bind {
+                    address: requested,
+                    source,
+                })?;
+            }
+            Err(source) => return Err(StartError::Bind { address, source }),
+        }
+    }
+}
+
 /// Take the operator lock through a worker from [`storage::start_locked`]:
 /// a running server and administrative commands never share a database.
 pub async fn hold_operator_lock(storage: &StorageHandle) -> Result<(), StartError> {
@@ -743,8 +766,7 @@ pub async fn start(settings: Settings, backend: Backend) -> Result<Running, Star
                 });
             }
         };
-        let address = listener.local_addr()?;
-        let socket = bind_udp(address).map_err(|source| StartError::Bind { address, source })?;
+        let (listener, socket, address) = bind_pair(requested, listener)?;
         tracing::info!(%address, "listening on TCP and UDP");
         listeners.push((listener, address));
         sockets.push(Arc::new(socket));
@@ -955,6 +977,20 @@ mod admission_tests {
     use crate::{config::Config, storage::MemoryStore};
     use std::{net::Ipv4Addr, sync::atomic::Ordering};
     use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+
+    #[tokio::test]
+    async fn only_port_zero_can_move_when_udp_is_taken() {
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let (listener, _occupied, first) = bind_pair(any, bind_tcp(any).unwrap()).unwrap();
+        let (replacement, udp, fixed) = bind_pair(any, listener).unwrap();
+        assert_ne!(fixed, first);
+        assert_eq!(replacement.local_addr().unwrap(), fixed);
+        assert_eq!(udp.local_addr().unwrap(), fixed);
+
+        let error = bind_pair(fixed, replacement).unwrap_err();
+        assert!(matches!(error, StartError::Bind { address, source }
+            if address == fixed && source.kind() == io::ErrorKind::AddrInUse));
+    }
 
     async fn fixture(invalid_runtime_duration: bool) -> (tempfile::TempDir, Running) {
         let directory = tempfile::tempdir().unwrap();

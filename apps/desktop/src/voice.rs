@@ -4,6 +4,7 @@
 //! badge on each server you listen to, pulsing while someone talks there;
 //! a server-scoped voice card distinguishing destination intent from observed
 //! speech, whose rows take you there; and the question before your voice goes to a second server.
+use crate::menus::{MenuAnchor, MenuTarget};
 use crate::{
     assets::icon,
     dialogs::{Tone, mix, modal, styled_button},
@@ -15,7 +16,7 @@ use crate::{
 };
 use gpui_kit::{Role as Role_, prelude::*, *};
 use nuschl_client::{Client, SecondServer, model::TextTarget};
-use std::{collections::BTreeMap, time::Duration};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Duration};
 
 mod status;
 use status::{Availability, Connection, Facts, State};
@@ -510,12 +511,8 @@ pub fn card(
     // its colour from the loss and opens its connection info.
     let worst = rows
         .iter()
-        .filter_map(|place| Some((place, this.loss.get(&place.target.server)?)))
-        .min_by_key(|(_, loss)| match loss.health() {
-            Health::Good => 0,
-            Health::Lossy => 1,
-            Health::Poor => 2,
-        });
+        .filter_map(|place| Some((place, this.ui.get(&place.target.server)?.loss.as_ref()?)))
+        .max_by_key(|(_, loss)| loss.health());
     let signal = match worst.map(|(_, loss)| loss.health()) {
         Some(Health::Lossy) => (WARNING, "Voice quality: some packet loss"),
         Some(Health::Poor) => (DANGER, "Voice quality: heavy packet loss"),
@@ -523,7 +520,7 @@ pub fn card(
         None if connected => (SUCCESS, "Voice connected"),
         None => (TEXT_MUTED, "Voice not connected"),
     };
-    let open = worst.map(|(place, _)| place.target.server.clone());
+    let open = worst.map(|(place, _)| place.target.clone());
     let text = match worst.map(|(_, loss)| loss.label()) {
         Some(loss) => format!("{} {loss}", summary(rows.iter().copied())),
         None => summary(rows.iter().copied()),
@@ -642,14 +639,14 @@ pub fn card(
                 layout::row()
                     .items_center()
                     .child(layout::fixed().child(match open {
-                        Some(server) => crate::dialogs::icon_button(
+                        Some(target) => crate::dialogs::icon_button(
                             "voice-signal",
                             "signal",
                             signal.1,
                             signal.0,
                             None,
                             move |this, _, cx| {
-                                if let Some(index) = this.client.server_index(&server) {
+                                if let Some(index) = target.resolve(&this.client) {
                                     this.panel = Some(crate::panels::Panel::Connection {
                                         server: index,
                                         origin: crate::menus::ActionOrigin::capture(
@@ -672,7 +669,10 @@ pub fn card(
                             .font_weight(FontWeight::BOLD)
                             .text_sm()
                             .child(layout::label("voice-connection-status", heading)),
-                    ),
+                    )
+                    .when_some(integrations_trigger(this, cx), |row, trigger| {
+                        row.child(trigger)
+                    }),
             )
             .child(
                 layout::scroll_region(
@@ -690,6 +690,59 @@ pub fn card(
             )
             .into_any_element(),
     )
+}
+
+/// The integrations picker's trigger, at the right of the voice card's heading.
+/// It appears only while the selected server has a card to show or hide.
+fn integrations_trigger(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
+    let (server, _) = this.selected_indices()?;
+    if this.client.surfaces(server).is_empty() {
+        return None;
+    }
+    let open = this
+        .menu
+        .as_ref()
+        .is_some_and(|menu| menu.target == MenuTarget::Integrations);
+    // The menu opens above the header row it hangs off.
+    let anchor = Rc::new(Cell::new(Bounds::default()));
+    let position = anchor.clone();
+    let hidden = crate::integrations::hidden(this, server);
+    let trigger = div()
+        .relative()
+        .flex_shrink_0()
+        .child(
+            canvas(move |bounds, _, _| position.set(bounds), |_, _, _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+        .child(crate::dialogs::icon_button(
+            "integrations-trigger",
+            "menu",
+            "Menu",
+            TEXT_MUTED,
+            (open || hidden).then_some(SELECTED),
+            move |this, window, cx| {
+                if this
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.target == MenuTarget::Integrations)
+                {
+                    this.menu = None;
+                    window.focus(&this.window_focus, cx);
+                } else {
+                    this.make_menu(
+                        server,
+                        MenuTarget::Integrations,
+                        MenuAnchor::Above(anchor.get()),
+                    );
+                }
+                cx.notify();
+            },
+            cx,
+        ));
+    Some(trigger.into_any_element())
 }
 
 /// An explicit answer is valid only for the named places that were shown.

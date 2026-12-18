@@ -10,7 +10,7 @@ pub const SLOT_MS: u64 = 20_000;
 pub const SLOTS: usize = 30;
 
 /// What the last minute says about a direction's health.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Health {
     /// No packet went missing.
     Good,
@@ -46,11 +46,9 @@ impl Counts {
         Self { good, late, lost }
     }
 
-    /// Every packet counted, lost or not.
-    pub fn packets(self) -> u32 {
-        self.good
-            .saturating_add(self.late)
-            .saturating_add(self.lost)
+    // A late packet is already included in good.
+    fn packets(self) -> u64 {
+        u64::from(self.good) + u64::from(self.lost)
     }
 }
 
@@ -60,6 +58,7 @@ impl Counts {
 pub struct Loss {
     /// The connection these rings count; a new one starts them over.
     generation: Option<u64>,
+    requested: Option<u64>,
     pub received: Ring,
     pub sent: Ring,
 }
@@ -67,7 +66,7 @@ pub struct Loss {
 impl Loss {
     /// Take both directions' cumulative counters at `now_ms`. A different
     /// connection than the rings last saw starts them over.
-    pub fn sample(&mut self, generation: u64, received: Counts, sent: Counts, now_ms: u64) {
+    pub fn sample(&mut self, generation: u64, received: Counts, sent: Option<Counts>, now_ms: u64) {
         if self.generation != Some(generation) {
             *self = Self {
                 generation: Some(generation),
@@ -75,16 +74,26 @@ impl Loss {
             };
         }
         self.received.sample(received, now_ms);
-        self.sent.sample(sent, now_ms);
+        if let Some(sent) = sent {
+            self.sent.sample(sent, now_ms);
+        }
+    }
+
+    /// The server supplies outgoing counters on request, once per slot.
+    pub fn request_due(&mut self, now: u64) -> bool {
+        if self
+            .requested
+            .is_some_and(|last| now.saturating_sub(last) < SLOT_MS)
+        {
+            return false;
+        }
+        self.requested = Some(now);
+        true
     }
 
     /// The signal the voice card shows: the worse of the two directions.
     pub fn health(&self) -> Health {
-        match (self.received.health(), self.sent.health()) {
-            (Health::Poor, _) | (_, Health::Poor) => Health::Poor,
-            (Health::Lossy, _) | (_, Health::Lossy) => Health::Lossy,
-            _ => Health::Good,
-        }
+        self.received.health().max(self.sent.health())
     }
 
     /// What both directions say, for screen readers and a tooltip.
@@ -100,107 +109,84 @@ impl Loss {
 /// A direction's loss over time.
 #[derive(Default)]
 pub struct Ring {
-    /// The packets of each finished bucket, oldest first.
-    done: VecDeque<Counts>,
-    /// When the bucket being counted started, and what it holds.
-    since: Option<u64>,
-    counted: Counts,
-    /// The counters the last sample saw.
+    slots: VecDeque<Bucket>,
+    start: u64,
     last: Option<Counts>,
 }
 
+#[derive(Default, Clone, Copy)]
+struct Bucket {
+    packets: u64,
+    lost: u64,
+}
+
+impl Bucket {
+    fn percent(self) -> u8 {
+        (self.lost * 100).div_ceil(self.packets.max(1)) as u8
+    }
+}
+
 impl Ring {
-    /// Take the cumulative counters at `now_ms`. Counters that fell back belong
-    /// to a fresh key, so the sample becomes the new base and the buckets kept
-    /// stay. What arrived since the last sample counts toward the bucket the
-    /// sample falls in; a gap longer than a bucket leaves the buckets in
-    /// between empty.
-    pub fn sample(&mut self, counters: Counts, now_ms: u64) {
-        let Some(last) = self.last else {
-            self.since = Some(now_ms);
-            self.last = Some(counters);
+    fn sample(&mut self, counters: Counts, now: u64) {
+        let Some(last) = self.last.replace(counters) else {
+            self.start = now;
+            self.slots.push_back(Bucket::default());
             return;
         };
-        let Some(deltas) = counters.minus(last) else {
-            self.last = Some(counters);
-            return;
-        };
-        self.last = Some(counters);
-        let mut since = *self.since.get_or_insert(now_ms);
-        if now_ms.saturating_sub(since) >= SLOT_MS {
-            let elapsed = (now_ms - since) / SLOT_MS;
-            self.close();
-            for _ in 1..elapsed.min(SLOTS as u64) {
-                self.done.push_back(Counts::default());
+        let elapsed = now.saturating_sub(self.start) / SLOT_MS;
+        self.start += elapsed * SLOT_MS;
+        for _ in 0..elapsed.min(SLOTS as u64) {
+            if self.slots.len() == SLOTS {
+                self.slots.pop_front();
             }
-            self.trim();
-            since += elapsed * SLOT_MS;
+            self.slots.push_back(Bucket::default());
         }
-        self.since = Some(since);
-        self.counted.good = self.counted.good.saturating_add(deltas.good);
-        self.counted.late = self.counted.late.saturating_add(deltas.late);
-        self.counted.lost = self.counted.lost.saturating_add(deltas.lost);
-    }
-
-    /// Finish the bucket being counted and keep it, dropping the oldest.
-    fn close(&mut self) {
-        self.done.push_back(self.counted);
-        self.counted = Counts::default();
-        self.trim();
-    }
-
-    fn trim(&mut self) {
-        while self.done.len() > SLOTS {
-            self.done.pop_front();
+        // A key change resets the counters. Each late arrival repairs a
+        // previously missing packet, keeping its original slot's total.
+        let repaired = last.lost.saturating_sub(counters.lost);
+        if counters.good < last.good
+            || counters.late < last.late
+            || repaired > counters.late - last.late
+            || repaired > counters.good - last.good
+        {
+            return;
+        }
+        let mut remaining = u64::from(repaired);
+        for slot in self.slots.iter_mut().rev() {
+            if remaining == 0 {
+                break;
+            }
+            let corrected = remaining.min(slot.lost);
+            slot.lost -= corrected;
+            remaining -= corrected;
+        }
+        if let Some(slot) = self.slots.back_mut() {
+            slot.packets += counters.packets() - last.packets();
+            slot.lost += u64::from(counters.lost.saturating_sub(last.lost));
         }
     }
 
-    /// The loss of each finished bucket, in percent, oldest first.
-    #[cfg(test)]
-    pub fn buckets(&self) -> impl Iterator<Item = u8> + '_ {
-        self.done.iter().copied().map(loss)
-    }
-
-    /// The finished buckets followed by the one still counting, so a panel
-    /// opened early shows the loss of this moment at its right edge.
-    pub fn bars(&self) -> impl Iterator<Item = u8> + '_ {
-        // The running bucket takes the oldest one's place, so the strip keeps
-        // its width once the ring is full.
-        let keep = SLOTS.saturating_sub(1).min(self.done.len());
-        let running = (self.counted.packets() > 0).then(|| loss(self.counted));
-        self.done
+    pub fn bars(&self) -> impl Iterator<Item = Option<u8>> + '_ {
+        self.slots
             .iter()
-            .skip(self.done.len() - keep)
-            .copied()
-            .map(loss)
-            .chain(running)
+            .map(|slot| (slot.packets > 0).then(|| slot.percent()))
     }
 
-    /// How long the finished buckets reach back, in whole minutes.
-    pub fn minutes(&self) -> u64 {
-        (self.done.len() as u64 * SLOT_MS / 60_000).max(1)
+    fn minutes(&self) -> u64 {
+        (self.slots.len() as u64 * SLOT_MS).div_ceil(60_000)
     }
 
-    /// The loss of the last minute as one percentage: a single lost packet in a
-    /// quiet bucket says nothing on its own, the minute it belongs to does.
     pub fn recent(&self) -> Option<u8> {
-        let window = (60_000 / SLOT_MS) as usize;
-        let finished = self
-            .done
-            .iter()
-            .skip(self.done.len().saturating_sub(window));
-        let counted = finished.fold(self.counted, |total, bucket| Counts {
-            good: total.good.saturating_add(bucket.good),
-            late: total.late.saturating_add(bucket.late),
-            lost: total.lost.saturating_add(bucket.lost),
-        });
-        (counted.packets() > 0).then(|| loss(counted))
+        let mut total = Bucket::default();
+        for slot in self.slots.iter().rev().take((60_000 / SLOT_MS) as usize) {
+            total.packets += slot.packets;
+            total.lost += slot.lost;
+        }
+        (total.packets > 0).then(|| total.percent())
     }
 
-    /// The worst loss of every bucket kept, in percent.
-    pub fn worst(&self) -> Option<u8> {
-        let running = (self.counted.packets() > 0).then(|| loss(self.counted));
-        self.done.iter().copied().map(loss).chain(running).max()
+    fn worst(&self) -> Option<u8> {
+        self.bars().flatten().max()
     }
 
     /// What the last minute's loss says about this direction.
@@ -226,36 +212,11 @@ impl Ring {
     }
 }
 
-impl Counts {
-    /// What this sample counted beyond `seen`, or nothing when the counters
-    /// went backwards.
-    fn minus(self, seen: Self) -> Option<Self> {
-        Some(Self {
-            good: self.good.checked_sub(seen.good)?,
-            late: self.late.checked_sub(seen.late)?,
-            lost: self.lost.checked_sub(seen.lost)?,
-        })
-    }
-}
-
-/// The loss of `counted` in percent, rounded up so one lost packet of a
-/// thousand reads as 1% rather than nothing.
-fn loss(counted: Counts) -> u8 {
-    let packets = counted.packets();
-    if packets == 0 || counted.lost == 0 {
-        return 0;
-    }
-    ((u64::from(counted.lost) * 100)
-        .div_ceil(u64::from(packets))
-        .min(100)) as u8
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Counts, Health, Loss, Ring, SLOT_MS, SLOTS};
 
-    /// A ring that saw `counters` at the start of each slot, closed by one more
-    /// sample at the end of the last.
+    /// One cumulative sample per slot.
     fn ring_of(slots: &[(u32, u32, u32)]) -> Ring {
         let mut ring = Ring::default();
         for (index, counters) in slots.iter().enumerate() {
@@ -264,12 +225,6 @@ mod tests {
                 index as u64 * SLOT_MS,
             );
         }
-        ring.sample(
-            slots
-                .last()
-                .map_or(Counts::default(), |c| Counts::new(c.0, c.1, c.2)),
-            slots.len() as u64 * SLOT_MS,
-        );
         ring
     }
 
@@ -279,11 +234,11 @@ mod tests {
         // The first sample only sets the counters that the next ones compare to.
         ring.sample(Counts::new(0, 0, 0), 0);
         ring.sample(Counts::new(100, 0, 0), SLOT_MS);
-        assert_eq!(ring.buckets().collect::<Vec<_>>(), [0]);
+        assert_eq!(ring.bars().collect::<Vec<_>>(), [None, Some(0)]);
         // A hundred good packets, then a hundred with a tenth lost.
         ring.sample(Counts::new(190, 0, 10), 2 * SLOT_MS);
-        ring.sample(Counts::new(190, 0, 10), 3 * SLOT_MS);
-        assert_eq!(ring.buckets().collect::<Vec<_>>(), [0, 0, 10]);
+
+        assert_eq!(ring.bars().collect::<Vec<_>>(), [None, Some(0), Some(10)]);
         // The minute holds a hundred quiet packets too, so its loss is five
         // percent even though the bucket behind it lost a tenth.
         assert_eq!(ring.recent(), Some(5));
@@ -295,7 +250,7 @@ mod tests {
         );
         // One lost packet of a thousand rounds up to one percent.
         let ring = ring_of(&[(0, 0, 0), (999, 0, 1)]);
-        assert_eq!(ring.buckets().last(), Some(1));
+        assert_eq!(ring.bars().last(), Some(Some(1)));
         assert_eq!(ring.health(), Health::Lossy);
         // Nothing lost reads as good health.
         let ring = ring_of(&[(0, 0, 0), (500, 0, 0), (900, 0, 0)]);
@@ -309,10 +264,13 @@ mod tests {
         ring.sample(Counts::new(10, 0, 5), SLOT_MS);
         // Five minutes without a sample: the buckets in between stay empty.
         ring.sample(Counts::new(10, 0, 5), 6 * SLOT_MS);
-        assert_eq!(ring.buckets().collect::<Vec<_>>(), [0, 34, 0, 0, 0, 0]);
+        assert_eq!(
+            ring.bars().collect::<Vec<_>>(),
+            [None, Some(34), None, None, None, None, None]
+        );
         // Counters that fell back are a fresh key: the buckets stay.
         ring.sample(Counts::new(1, 0, 0), 7 * SLOT_MS);
-        assert_eq!(ring.buckets().count(), 6);
+        assert_eq!(ring.bars().count(), 8);
     }
 
     #[test]
@@ -321,7 +279,6 @@ mod tests {
         for slot in 0..=SLOTS as u64 + 5 {
             ring.sample(Counts::new(slot as u32 * 10, 0, 0), slot * SLOT_MS);
         }
-        assert_eq!(ring.buckets().count(), SLOTS);
         assert_eq!(ring.bars().count(), SLOTS);
         assert_eq!(ring.minutes(), 10);
         assert_eq!(
@@ -335,13 +292,39 @@ mod tests {
         let mut ring = Ring::default();
         ring.sample(Counts::new(0, 0, 0), 0);
         ring.sample(Counts::new(995, 0, 5), SLOT_MS / 2);
-        assert_eq!(ring.bars().collect::<Vec<_>>(), [1]);
+        assert_eq!(ring.bars().collect::<Vec<_>>(), [Some(1)]);
         assert_eq!(ring.recent(), Some(1));
         assert_eq!(ring.health(), Health::Lossy);
     }
 
     #[test]
-    fn a_quarter_of_a_connection_is_one_from_the_other() {
+    fn a_late_packet_repairs_the_original_slot_and_counts_once() {
+        let mut ring = Ring::default();
+        ring.sample(Counts::default(), 0);
+        ring.sample(Counts::new(9, 0, 1), 1);
+        assert_eq!(ring.recent(), Some(10));
+        ring.sample(Counts::new(10, 1, 0), SLOT_MS);
+        assert_eq!(ring.recent(), Some(0));
+        assert_eq!(ring.worst(), Some(0));
+        ring.sample(Counts::new(10, 1, 1), SLOT_MS + 1);
+        assert_eq!(ring.recent(), Some(10));
+        assert_eq!(ring.bars().collect::<Vec<_>>(), [Some(0), Some(100)]);
+        ring.sample(Counts::new(11, 2, 0), SLOT_MS + 2);
+        assert_eq!(ring.recent(), Some(0));
+    }
+
+    #[test]
+    fn the_recent_window_expires_old_loss() {
+        let mut ring = Ring::default();
+        ring.sample(Counts::default(), 0);
+        ring.sample(Counts::new(9, 0, 1), 1);
+        ring.sample(Counts::new(10, 0, 1), 60_000);
+        assert_eq!(ring.recent(), Some(0));
+        assert_eq!(ring.worst(), Some(10));
+    }
+
+    #[test]
+    fn the_recent_percentage_weights_packets_across_slots() {
         let mut ring = Ring::default();
         ring.sample(Counts::new(0, 0, 0), 0);
         ring.sample(Counts::new(2, 0, 0), SLOT_MS);
@@ -355,20 +338,33 @@ mod tests {
     #[test]
     fn the_worse_direction_decides_the_signal() {
         let mut loss = Loss::default();
-        loss.sample(1, Counts::new(0, 0, 0), Counts::new(0, 0, 0), 0);
+        loss.sample(1, Counts::default(), Some(Counts::default()), 0);
         loss.sample(
             1,
             Counts::new(900, 0, 100),
-            Counts::new(500, 0, 0),
+            Some(Counts::new(500, 0, 0)),
             2 * SLOT_MS,
         );
         assert_eq!(loss.received.health(), Health::Poor);
         assert_eq!(loss.sent.health(), Health::Good);
         assert_eq!(loss.health(), Health::Poor);
         // A new connection starts over.
-        loss.sample(2, Counts::new(10, 0, 0), Counts::new(10, 0, 0), 3 * SLOT_MS);
-        assert_eq!(loss.received.buckets().count(), 0);
+        loss.sample(2, Counts::new(10, 0, 0), None, 3 * SLOT_MS);
+        assert_eq!(loss.received.bars().count(), 1);
         assert_eq!(loss.health(), Health::Good);
+    }
+
+    #[test]
+    fn stats_requests_follow_the_connection_and_outgoing_samples_start_at_the_first_reply() {
+        let mut loss = Loss::default();
+        loss.sample(1, Counts::default(), None, 0);
+        assert!(loss.request_due(0));
+        loss.sample(1, Counts::default(), Some(Counts::new(8, 0, 2)), 1);
+        assert_eq!(loss.sent.recent(), None);
+        assert!(!loss.request_due(SLOT_MS - 1));
+        assert!(loss.request_due(SLOT_MS));
+        loss.sample(2, Counts::default(), None, SLOT_MS + 1);
+        assert!(loss.request_due(SLOT_MS + 1));
     }
 
     #[test]
@@ -378,7 +374,7 @@ mod tests {
         assert_eq!(ring.worst(), Some(10));
         assert_eq!(
             ring.label("Sent"),
-            "Sent: 4% in the last minute, 10% at worst in the last minute."
+            "Sent: 4% in the last minute, 10% at worst in the last 2 minutes."
         );
         assert_eq!(
             Ring::default().label("Sent"),

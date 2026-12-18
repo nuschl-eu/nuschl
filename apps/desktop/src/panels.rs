@@ -55,6 +55,19 @@ pub enum Panel {
 }
 
 impl Panel {
+    /// The dialog id of this panel: each panel keeps its own scroll, so the one
+    /// a menu opens starts at the top.
+    pub(crate) fn dialog(&self) -> &'static str {
+        match self {
+            Self::UserInfo { .. } => "panel-user",
+            Self::IdentityAlarm { .. } => "panel-identity-alarm",
+            Self::Connection { .. } => "panel-connection",
+            Self::RegisteredUsers { .. } => "panel-users",
+            Self::Bans { .. } => "panel-bans",
+            Self::Acl { .. } => "panel-acl",
+            Self::ChannelEdit { .. } => "panel-channel",
+        }
+    }
     pub(crate) fn origin(&self) -> Option<&ActionOrigin> {
         match self {
             Self::UserInfo { origin, .. }
@@ -84,38 +97,23 @@ impl Panel {
 /// hold nothing yet show as a stub, so the strip always reads as ten minutes.
 fn loss_histogram(loss: &crate::loss::Loss) -> AnyElement {
     let strip = |ring: &crate::loss::Ring, direction: &'static str| {
-        let mut bars: Vec<AnyElement> = ring
-            .bars()
+        let bars = ring.bars().collect::<Vec<_>>();
+        let picture = std::iter::repeat_n(None, crate::loss::SLOTS - bars.len())
+            .chain(bars)
             .map(|percent| {
-                let height = 3. + f32::from(percent) * 0.25;
-                let colour = match crate::loss::Health::of(percent) {
-                    crate::loss::Health::Good => SUCCESS,
-                    crate::loss::Health::Lossy => WARNING,
-                    crate::loss::Health::Poor => DANGER,
+                let colour = match percent.map(crate::loss::Health::of) {
+                    None => TEXT_MUTED,
+                    Some(crate::loss::Health::Good) => SUCCESS,
+                    Some(crate::loss::Health::Lossy) => WARNING,
+                    Some(crate::loss::Health::Poor) => DANGER,
                 };
+                let height = percent.map_or(2., |value| 3. + f32::from(value) * 0.25);
                 div()
                     .w(px(6.))
                     .h(px(height))
                     .rounded(px(1.))
                     .bg(color(colour))
-                    .into_any_element()
-            })
-            .collect();
-        // The ring starts with the oldest bucket; the picture reads left to right
-        // with the newest at the right, so the few bars of a fresh call stay
-        // there instead of crawling from the middle.
-        let empty = crate::loss::SLOTS.saturating_sub(bars.len());
-        let mut picture: Vec<AnyElement> = (0..empty)
-            .map(|_| {
-                div()
-                    .w(px(6.))
-                    .h(px(2.))
-                    .rounded(px(1.))
-                    .bg(color(TEXT_MUTED))
-                    .into_any_element()
-            })
-            .collect();
-        picture.append(&mut bars);
+            });
         div()
             .flex()
             .items_end()
@@ -553,7 +551,7 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                 let bitrate = crate::bitrate::place_line(&bitrate);
                 rows.push(row("Voice bitrate", bitrate, 12));
             }
-            let histogram = match this.loss.get(&view.id) {
+            let histogram = match this.ui_of(*server).and_then(|ui| ui.loss.as_ref()) {
                 Some(loss) => div().px_6().child(loss_histogram(loss)).into_any_element(),
                 None => div().into_any_element(),
             };
@@ -860,7 +858,7 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
     };
     Some(modal(
         this,
-        "panel",
+        panel.dialog(),
         "Details",
         title,
         token,
