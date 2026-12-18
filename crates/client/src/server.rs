@@ -178,6 +178,9 @@ pub struct ServerState {
     pub users: BTreeMap<u32, User>,
     /// Calls others announced with a card (`Client::calls_in`).
     pub calls: Vec<crate::client::Call>,
+    /// Integration surfaces their senders announced (`Client::surfaces`).
+    pub surfaces: Vec<crate::client::ReceivedSurface>,
+    pub(crate) kit: crate::client::Kit,
     pub(crate) ended_calls: VecDeque<crate::client::EndedCall>,
     /// Channels this connection has seen (cached ones not among them go).
     pub seen_channels: BTreeSet<u32>,
@@ -318,6 +321,8 @@ impl ServerState {
             own_session: None,
             users: BTreeMap::new(),
             calls: Vec::new(),
+            surfaces: Vec::new(),
+            kit: Default::default(),
             ended_calls: VecDeque::new(),
             seen_channels: BTreeSet::new(),
             muted: true,
