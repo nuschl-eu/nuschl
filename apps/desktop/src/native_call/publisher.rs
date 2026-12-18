@@ -6,7 +6,9 @@ use super::{
     video_kind,
 };
 use futures_util::{FutureExt as _, future::BoxFuture, stream::FuturesUnordered};
-use nuschl_client::native::sfu::{Media, MediaEvent, Purpose, Reason, Route, VideoKind};
+use nuschl_client::native::sfu::{
+    Media, MediaEvent, Purpose, Reason, Route, VideoKind, video_payload_rate,
+};
 use nuschl_ipc::video::{Capture, CaptureLimits, Error, Source, VideoFrame};
 #[cfg(target_os = "linux")]
 use nuschl_ipc::video::{CaptureFailure, portal};
@@ -374,6 +376,7 @@ impl Publisher {
         display: &Display<'_>,
         selection: Selection,
         report: Option<Feed>,
+        sharing_audio: bool,
         upload_decreased: bool,
     ) {
         let has_screen = self.slots[index(Source::Screen)].is_some();
@@ -383,9 +386,9 @@ impl Publisher {
                 let preference = selection.preference(VideoKind::Camera);
                 u64::from(track.encoding.ceiling(preference).bitrate)
             });
-        // Reserve packet and SFrame overhead, then give each source the rate
-        // it can use. Under congestion, an active camera and screen share it.
-        let available = self.estimate.map(|rate| rate.saturating_mul(72) / 100);
+        let available = self
+            .estimate
+            .map(|rate| video_payload_rate(rate, sharing_audio));
         for source in SOURCES {
             let Some(track) = self.slots[index(source)].as_mut() else {
                 continue;

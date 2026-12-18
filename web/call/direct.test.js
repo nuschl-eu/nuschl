@@ -146,10 +146,17 @@ test("direct waits for consent, upload headroom and both ICE legs, then falls ba
   await signal(1, subscribe, "active");
   assert.notEqual(subscribe.track(remoteTrack).receiver, remoteTrack.receiver);
 
+  // Carry both live controls over the direct leg and back to the SFU.
+  const limits = { maxBitrate: 4_500_000, scaleResolutionDownBy: 2, maxFramerate: 30 };
+  await sfuSender.setParameters({ encodings: [limits] });
+  await publish.tick();
+  assert.deepEqual(publish.sender(sfuSender).getParameters().encodings, [limits]);
+
   outgoing.bitrate = 4_000_000;
   await publish.tick();
   assert.equal(sfuSender.track, track);
   assert.equal(publish.sender(sfuSender), sfuSender);
+  assert.deepEqual(sfuSender.getParameters().encodings, [limits]);
   await signal(1, subscribe, "close");
   assert.equal(subscribe.track(remoteTrack), remoteTrack);
 });
