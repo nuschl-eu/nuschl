@@ -174,17 +174,16 @@ mod supervisor {
             let exchange = async {
                 process.worker.input.write_all(&frame).await?;
                 process.worker.input.flush().await?;
-                read_reply::<MathResponse>(&mut process.worker.output, MAX_FRAME_BYTES).await
+                read_reply::<MathResponse>(&mut process.worker.output, MAX_FRAME_BYTES, id).await
             };
-            let reply = match timeout(DEADLINE, exchange).await {
-                Ok(Ok(reply)) if reply.request_id == id => reply,
-                outcome => {
+            let reply = match timeout(DEADLINE, exchange)
+                .await
+                .unwrap_or(Err(Error::Timeout))
+            {
+                Ok(reply) => reply,
+                Err(error) => {
                     self.kill().await;
-                    return Err(match outcome {
-                        Err(_) => Error::Timeout,
-                        Ok(Err(error)) => error,
-                        Ok(Ok(_)) => Error::InvalidResponse,
-                    });
+                    return Err(error);
                 }
             };
             process.served += 1;
