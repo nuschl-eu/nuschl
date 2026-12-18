@@ -3934,6 +3934,24 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" "experimental" "logging" "prettyplease" "runtime" ];
       };
+      "biquad" = rec {
+        crateName = "biquad";
+        version = "0.6.0";
+        edition = "2024";
+        sha256 = "1d0wkxf3h9ngwx93dgjlygsfzn0wdaz7ygf5plwl2l347x18zvld";
+        authors = [
+          "Emil Fresk <emil.fresk@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+            usesDefaultFeatures = false;
+            features = [ "libm" ];
+          }
+        ];
+
+      };
       "bit-set 0.10.0" = rec {
         crateName = "bit-set";
         version = "0.10.0";
@@ -25984,6 +26002,10 @@ rec {
             features = [ "http1" "json" "query" "tokio" ];
           }
           {
+            name = "biquad";
+            packageId = "biquad";
+          }
+          {
             name = "clap";
             packageId = "clap";
             features = [ "derive" "env" ];
@@ -26919,6 +26941,7 @@ rec {
           }
         ];
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ../../apps/transfer-worker; };
+        libName = "nuschl_transfer_worker";
         dependencies = [
           {
             name = "async-executor";
@@ -26945,6 +26968,10 @@ rec {
             packageId = "magic-wormhole";
             usesDefaultFeatures = false;
             features = [ "transfer" ];
+          }
+          {
+            name = "nuschl-core";
+            packageId = "nuschl-core";
           }
           {
             name = "nuschl-ipc";
