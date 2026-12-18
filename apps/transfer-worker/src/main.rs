@@ -31,9 +31,14 @@ use magic_wormhole::{
 use nuschl_ipc::{
     Envelope, TransferEvent, TransferRequest, WormholeServers, read_frame, write_frame,
 };
-use nuschl_transfer_worker::{
-    Budget, CHUNK, CODE_WORDS, MAX_PICKUPS, Throttle, abilities, config, relay_hints, retry_delay,
-};
+use nuschl_transfer_worker::{Budget, Throttle, abilities, config, relay_hints, retry_delay};
+
+/// Pickups of one offer that run at once; the next code waits for a free slot.
+const MAX_PICKUPS: usize = 4;
+/// Received bytes per `Data` event.
+const CHUNK: usize = 256 * 1024;
+/// Words in a code ("7-guitarist-revenge"), as other wormhole clients make them.
+const CODE_WORDS: usize = 2;
 
 /// Resolves once the supervisor cancels or goes away.
 type Cancel = Shared<BoxFuture<'static, ()>>;
@@ -247,12 +252,13 @@ async fn receive(
         .map_err(|error| failure(&error))?
         .ok_or("Cancelled.")?;
     let size = request.file_size();
-    if size > max_size {
-        let _ = request.reject().await;
-        return Err("The file is larger than its offer said.".into());
-    }
-    // The other side supplies this text: word it as Nuschl shows every file
-    // name, without control or text-direction characters.
+    let budget = match Budget::for_offer(size, max_size) {
+        Ok(budget) => budget,
+        Err(reason) => {
+            let _ = request.reject().await;
+            return Err(reason.into());
+        }
+    };
     let name = nuschl_core::transfer::display_name(&request.file_name());
     emit(TransferEvent::Started {
         peer: 0,
@@ -261,7 +267,7 @@ async fn receive(
     });
     let mut sink = Sink {
         buffer: Vec::with_capacity(CHUNK),
-        budget: Budget::new(size),
+        budget,
     };
     request
         .accept(|_| {}, progress(0), &mut sink, cancel)
