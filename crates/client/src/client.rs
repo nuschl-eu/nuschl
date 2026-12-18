@@ -15,7 +15,7 @@ use crate::{
     names::{self, Preferences},
     navigation::PageOwner,
     platform::{CacheKey, ChangeRequest, Platform, RenderKey, Request, request_id},
-    server::{CertificatePrompt, HistoryProgress, ServerState, Status, conversation_of},
+    server::{CertificatePrompt, HistoryProgress, ServerState, Status},
     timeline::{Change, MAX_TIMELINE, Page},
     voice::{self, Seat, Unmute, Voice},
 };
@@ -202,6 +202,8 @@ pub enum Update {
     OwnMessage,
     /// Something arrived out of sight that deserves a notification.
     Notify(Notification),
+    /// Open this page: a link a bot sent in answer to a card's web control.
+    Link(String),
     /// The Nuschl extension was negotiated (the server's policy, e.g. its
     /// minimum version, is in the server's state).
     Negotiated { server: String },
@@ -278,10 +280,13 @@ pub enum SendError {
 }
 
 mod call;
+mod integration;
 mod plugin;
 mod share;
 pub(crate) use call::EndedCall;
 pub use call::{Call, MAX_CALLS, OwnCall};
+pub(crate) use integration::Kit;
+pub use integration::{MAX_SURFACES, ReceivedSurface};
 pub use plugin::{
     MAX_PLUGIN_QUEUE, MAX_PLUGIN_QUEUE_BYTES, MAX_PLUGIN_RECEIVERS, PluginDataEvent,
     ReceivedPluginData,
@@ -651,6 +656,7 @@ impl Client {
                 server.certificate = None;
                 server.dismiss_notice();
                 server.calls.clear();
+                server.clear_surfaces();
                 // It joins the channel you were last in there.
                 let id = server.id.clone();
                 self.forget_plugin_data(&id);
@@ -752,6 +758,7 @@ impl Client {
         }
         server.users.clear();
         server.calls.clear();
+        server.clear_surfaces();
         server.talking.clear();
         server.transport = None;
         server.audio_status = "Audio disconnected".into();
@@ -1962,9 +1969,7 @@ impl Client {
             && (owner.generation != state.generation
                 || owner.epoch != state.page_epoch
                 || state.history_identity().as_ref() != Some(&owner.identity)
-                || (state.channels[position].storage_key != owner.key
-                    && (conversation_of(&owner.key).is_some()
-                        || state.channels[position].conversation.is_some()))
+                || state.channels[position].storage_key != owner.key
                 || owner.archive.is_some_and(|id| {
                     ticket.source != HistorySource::ServerArchive
                         || state.history_source != HistorySource::ServerArchive
@@ -2317,6 +2322,7 @@ impl Client {
                     }
                     server.users.clear();
                     server.calls.clear();
+                    server.clear_surfaces();
                     server.talking.clear();
                     server.transport = None;
                     server.permissions.clear();
@@ -2601,12 +2607,11 @@ impl Client {
         if durable.is_some() {
             message.id = None;
         }
-        // A channel's rows are its conversation's; until this view learned
-        // one, a message stored under its id still finds it.
+        // ChannelInfo establishes the binding. A render from an earlier
+        // channel can finish while its replacement still awaits ChannelInfo.
         let shows = |channel: &ConversationState| match &target {
             TextTarget::Channel(_) => {
-                channel.target == target
-                    && (channel.storage_key == storage_key || channel.conversation.is_none())
+                channel.target == target && channel.storage_key == storage_key
             }
             _ => {
                 channel.storage_key == storage_key
@@ -2617,36 +2622,30 @@ impl Client {
                         ))
             }
         };
-        let position = if let Some(position) = durable {
-            position
-        } else if let Some(position) = server.channels.iter().position(shows) {
-            // A channel whose conversation this view had not learned yet
-            // takes the message's, and its rows with it.
-            if let Some(conversation) = conversation_of(&storage_key) {
-                server.channels[position].bind_conversation(Some(conversation));
-            }
-            position
-        } else if let TextTarget::Direct(_) = target {
-            let name = peer
-                .as_ref()
-                .map(|peer| names::display_name(peer, &self.preferences))
-                .unwrap_or("Direct message");
-            server.received_direct(name, target.clone(), peer.clone(), storage_key.clone())
-        } else if let TextTarget::DirectConversation(id) = target {
-            // A durable direct conversation, perhaps new.
-            let name = match &peer {
-                Some(peer) => names::display_name(peer, &self.preferences).to_string(),
-                None if message.outgoing => server
-                    .directs
-                    .get(&id)
-                    .map(|direct| direct.name.clone())
-                    .unwrap_or_else(|| "Direct message".into()),
-                None => message.message.author.clone(),
+        let position =
+            if let Some(position) = durable.or_else(|| server.channels.iter().position(shows)) {
+                position
+            } else if let TextTarget::Direct(_) = target {
+                let name = peer
+                    .as_ref()
+                    .map(|peer| names::display_name(peer, &self.preferences))
+                    .unwrap_or("Direct message");
+                server.received_direct(name, target.clone(), peer.clone(), storage_key.clone())
+            } else if let TextTarget::DirectConversation(id) = target {
+                // A durable direct conversation, perhaps new.
+                let name = match &peer {
+                    Some(peer) => names::display_name(peer, &self.preferences).to_string(),
+                    None if message.outgoing => server
+                        .directs
+                        .get(&id)
+                        .map(|direct| direct.name.clone())
+                        .unwrap_or_else(|| "Direct message".into()),
+                    None => message.message.author.clone(),
+                };
+                server.direct_view(id, &name, peer.clone())
+            } else {
+                return None;
             };
-            server.direct_view(id, &name, peer.clone())
-        } else {
-            return None;
-        };
         let direct = matches!(
             target,
             TextTarget::Direct(_) | TextTarget::DirectConversation(_)
@@ -2873,21 +2872,19 @@ impl Client {
                         channel.timeline.reset();
                     }
                 }
-                // A server that names no conversations keeps its rows under the
-                // channel id, including one restored from a Nuschl server.
+                // Stock servers key channels by numeric ID. Direct views
+                // keep their peer identity through reconnects.
                 if !history {
                     for channel in &mut server.channels {
-                        channel.bind_conversation(None);
+                        if matches!(channel.target, TextTarget::Channel(_))
+                            && channel.conversation.is_some()
+                        {
+                            channel.bind_conversation(None);
+                        }
                     }
-                    let cached: Vec<u32> = server
-                        .bookmark
-                        .cached_channels
-                        .iter()
-                        .map(|channel| channel.id)
-                        .collect();
                     let mut changed = false;
-                    for id in cached {
-                        changed |= server.bookmark.cache_conversation(id, None);
+                    for cached in &mut server.bookmark.cached_channels {
+                        changed |= cached.conversation.take().is_some();
                     }
                     if changed {
                         self.updates.push(Update::BookmarksChanged);
@@ -3328,7 +3325,11 @@ impl Client {
                         .get(&user.session)
                         .is_none_or(|own| own.instance == 0);
                 let arrived = user.clone();
-                server.users.insert(user.session, user);
+                if let Some(old) = server.users.insert(user.session, user)
+                    && old.instance != arrived.instance
+                {
+                    server.forget_surfaces(old.session);
+                }
                 if own_arrived {
                     fetch_pending_avatars(self.platform.as_ref(), server);
                 }
@@ -3364,6 +3365,7 @@ impl Client {
                     self.platform.play_sound(&server.id, sound);
                 }
                 server.users.remove(&session);
+                server.forget_surfaces(session);
                 server.talking.remove(&session);
                 server.legacy_voice.remove(&session);
             }
@@ -7121,6 +7123,19 @@ mod tests {
                 ..Default::default()
             }),
         });
+        // A pending render can finish between ChannelState and ChannelInfo.
+        assert!(
+            client
+                .receive_message(
+                    &id,
+                    1,
+                    TextTarget::Channel(2),
+                    conversation_key(&[2; 16]),
+                    None,
+                    recovery_row(2)
+                )
+                .is_none()
+        );
         client.handle(Input::Server {
             server: id.clone(),
             generation: 1,
@@ -7239,27 +7254,35 @@ mod tests {
         );
     }
 
-    /// A message can reach the client before it names the channel's
-    /// conversation; the view takes the conversation from the message.
     #[test]
-    fn a_channel_learns_its_conversation_from_the_first_stored_message() {
+    fn stock_reconnect_keeps_the_same_direct_view_for_a_returning_peer() {
         let (mut client, _, id) = connected();
-        assert!(
-            client
-                .receive_message(
-                    &id,
-                    1,
-                    TextTarget::Channel(2),
-                    conversation_key(&[5; 16]),
-                    None,
-                    recovery_row(4),
-                )
-                .is_some()
-        );
-        let two = channel(&client, 2);
+        let mut peer = User {
+            session: 2,
+            certificate_hash: Some("peer".into()),
+            ..User::default()
+        };
+        let direct = client.servers[0].stock_direct_view(&peer, "Peer");
+        client.disconnect(0);
+        client.connect(0, None, false);
+        client.handle(Input::Server {
+            server: id,
+            generation: client.servers[0].generation,
+            event: ServerEvent::Negotiated {
+                capabilities: Vec::new(),
+                policy: None,
+            },
+        });
+        let position = channel(&client, direct);
         assert_eq!(
-            client.servers[0].channels[two].storage_key,
-            conversation_key(&[5; 16])
+            client.servers[0].channels[position].storage_key,
+            "direct:peer"
+        );
+        peer.session = 3;
+        assert_eq!(client.servers[0].stock_direct_view(&peer, "Peer"), direct);
+        assert_eq!(
+            client.servers[0].channels[position].target,
+            TextTarget::Direct(3)
         );
     }
 
