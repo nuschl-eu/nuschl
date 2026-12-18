@@ -12,7 +12,10 @@
 use crate::{document::InlineMath, state::Desktop};
 use gpui_kit::*;
 use nuschl_ipc::math::{MathImage, MathRequest, MathWorker};
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell, collections::HashMap, ops::Range, path::PathBuf, rc::Rc, sync::Arc,
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Formulas kept rendered; past it, the least recently shown go.
@@ -244,7 +247,10 @@ fn request(key: Key, size: f32, cx: &mut App) -> bool {
     let sent = cx.update_global::<Cache, _>(|cache, _| {
         let jobs = cache.jobs.get_or_insert_with(|| {
             let (jobs, queue) = mpsc::channel(QUEUE);
-            cache.runtime.spawn(serve(queue));
+            cache.runtime.spawn(async move {
+                let executable = nuschl_sandbox::sibling("nuschl-math-worker").ok();
+                serve(queue, executable).await;
+            });
             jobs
         });
         jobs.try_send(job).is_ok()
@@ -298,9 +304,13 @@ fn evict(cache: &mut Cache) {
 
 /// The math worker's loop on the tokio runtime: one formula at a time,
 /// stopping the worker when idle.
-async fn serve(mut jobs: mpsc::Receiver<Job>) {
-    let executable = nuschl_sandbox::sibling("nuschl-math-worker")
-        .unwrap_or_else(|_| "nuschl-math-worker".into());
+async fn serve(mut jobs: mpsc::Receiver<Job>, executable: Option<PathBuf>) {
+    let Some(executable) = executable.filter(|path| path.is_absolute() && path.is_file()) else {
+        while let Some(job) = jobs.recv().await {
+            let _ = job.reply.send(Err("nuschl-math-worker is missing".into()));
+        }
+        return;
+    };
     let mut worker = MathWorker::new(executable);
     loop {
         let job = if worker.running() {
@@ -608,8 +618,10 @@ fn spaces(width: Pixels, nbsp: Pixels, narrow: Option<Pixels>) -> (String, Pixel
 
 #[cfg(test)]
 mod tests {
-    use super::spaces;
+    use super::{Job, serve, spaces};
     use gpui_kit::px;
+    use nuschl_ipc::math::MathRequest;
+    use tokio::sync::{mpsc, oneshot};
 
     #[test]
     fn stand_ins_are_as_wide_as_the_formula_and_barely_wider() {
@@ -620,5 +632,33 @@ mod tests {
         assert_eq!((text.chars().count(), width), (3, px(12.)));
         // Something always stands in.
         assert_eq!(spaces(px(0.), px(4.), None).0.chars().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_math_worker_is_named() {
+        let directory = nuschl_testkit::temp_dir();
+        let missing = directory.path().join("nuschl-math-worker");
+        let (jobs, queue) = mpsc::channel(4);
+        let served = tokio::spawn(serve(queue, Some(missing)));
+        for tex in ["x", "y"] {
+            let (reply, answer) = oneshot::channel();
+            jobs.send(Job {
+                request: MathRequest {
+                    tex: tex.into(),
+                    display: false,
+                    size: 12.,
+                },
+                reply,
+            })
+            .await
+            .expect("the loop takes the formula");
+            assert_eq!(
+                answer.await,
+                Ok(Err("nuschl-math-worker is missing".to_string())),
+                "{tex}"
+            );
+        }
+        drop(jobs);
+        served.await.expect("the loop ends with its queue");
     }
 }
