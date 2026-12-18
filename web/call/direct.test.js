@@ -146,10 +146,17 @@ test("direct waits for consent, upload headroom and both ICE legs, then falls ba
   await signal(1, subscribe, "active");
   assert.notEqual(subscribe.track(remoteTrack).receiver, remoteTrack.receiver);
 
+  // Carry both live controls over the direct leg and back to the SFU.
+  const limits = { maxBitrate: 4_500_000, scaleResolutionDownBy: 2, maxFramerate: 30 };
+  await sfuSender.setParameters({ encodings: [limits] });
+  await publish.tick();
+  assert.deepEqual(publish.sender(sfuSender).getParameters().encodings, [limits]);
+
   outgoing.bitrate = 4_000_000;
   await publish.tick();
   assert.equal(sfuSender.track, track);
   assert.equal(publish.sender(sfuSender), sfuSender);
+  assert.deepEqual(sfuSender.getParameters().encodings, [limits]);
   await signal(1, subscribe, "close");
   assert.equal(subscribe.track(remoteTrack), remoteTrack);
 });
@@ -173,11 +180,12 @@ test("available upload above the screen tier baseline can offer direct despite a
   globalThis.RTCRtpScriptTransform = class {};
   const host = call(1);
   host.screenRate = true;
+  host.publishLimits = { screen: { height: 1440, fps: 30 } };
   const initial = Connection.opened.length;
   let upload = 9_900_000;
   host.publisher = { getStats: async () => bitrates(upload) };
   host.sources.set("screen", {
-    track, tier: "2", remoteCap: [2160, 60, 24_000_000],
+    track, remoteCap: [2160, 60, 24_000_000],
     transceiver: { mid: "s0", sender: sender(track, { maxBitrate: 24_000_000 }, () => {}) },
   });
   const publish = new DirectPaths(host);

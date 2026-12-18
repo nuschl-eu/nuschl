@@ -63,8 +63,16 @@ try {
   assert.deepEqual(await guest.evaluate(() => videoCaptureCalls), []);
 
   await hostPage.getByText("Advanced", { exact: true }).click();
-  await hostPage.getByLabel("Camera limit").selectOption("0");
-  await hostPage.getByLabel("Screen limit").selectOption("0");
+  for (const [source, height, fps] of [["Camera", "180", "30"], ["Screen", "720", "15"]]) {
+    const resolution = hostPage.getByRole("combobox", { name: `${source} max resolution`, exact: true });
+    const frameRate = hostPage.getByRole("combobox", { name: `${source} max frame rate`, exact: true });
+    assert.equal(await resolution.inputValue(), "");
+    assert.equal(await frameRate.inputValue(), "");
+    await resolution.selectOption(height);
+    await frameRate.selectOption(fps);
+    assert.equal(await resolution.inputValue(), height);
+    assert.equal(await frameRate.inputValue(), fps);
+  }
   await hostPage.getByRole("button", { name: "Start camera", exact: true }).click();
   await hostPage.getByRole("button", { name: "Share screen", exact: true }).click();
   await guest.waitForFunction(() => {

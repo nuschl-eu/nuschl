@@ -18,7 +18,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nuschl_client::native::{Presences, UserKey, sfu::Quality};
+use nuschl_client::native::{Presences, UserKey};
 use nuschl_session::{
     connection::{ActionSubject, Command, CommandAuthority, TextTarget, User},
     model::{ChannelEdit, UserAction, VoiceTargetSpec, permission as perm},
@@ -324,7 +324,7 @@ enum Entry {
         label: String,
         icon: &'static str,
         danger: bool,
-        choice: Option<bool>,
+        choice: Option<(Role, bool)>,
         action: Action,
     },
     Volume {
@@ -397,6 +397,13 @@ fn danger(
 }
 
 impl Entry {
+    fn choice(mut self, role: Role, selected: bool) -> Self {
+        if let Self::Item { choice, .. } = &mut self {
+            *choice = Some((role, selected));
+        }
+        self
+    }
+
     fn access(mut self, access: Access) -> Self {
         if let Self::Item {
             access: current, ..
@@ -884,14 +891,13 @@ impl Desktop {
                     "integration:{server}-{}-{}",
                     entry.sender_instance, entry.surface.id
                 );
-                let mut item = local_item(label, "check", move |this, _, _, cx| {
-                    this.toggle_integration(key.clone(), cx);
-                })
-                .key(id);
-                if let Entry::Item { choice, .. } = &mut item {
-                    *choice = Some(shown);
-                }
-                entries.push(item);
+                entries.push(
+                    local_item(label, "check", move |this, _, _, cx| {
+                        this.toggle_integration(key.clone(), cx);
+                    })
+                    .key(id)
+                    .choice(Role::MenuItemCheckBox, shown),
+                );
             }
             return entries;
         }
@@ -905,18 +911,26 @@ impl Desktop {
         }
         if let MenuTarget::VideoQuality(generation, feed) = menu.target {
             for (video, label, selected) in self.video_quality_commands(generation, feed) {
-                // The tier limits follow an own source's modes.
-                if video == VideoChoice::Quality(Quality::Auto) && !entries.is_empty() {
+                if matches!(
+                    video,
+                    VideoChoice::LowLatency
+                        | VideoChoice::Resolution(None)
+                        | VideoChoice::FrameRate(None)
+                ) {
                     entries.push(Entry::Separator);
                 }
-                let mut entry = local_item(label, "check", move |this, _, _, cx| {
-                    this.set_video_choice(generation, feed, video, cx);
-                })
-                .key(format!("quality:{video:?}"));
-                if let Entry::Item { choice, .. } = &mut entry {
-                    *choice = Some(selected);
-                }
-                entries.push(entry);
+                let role = if video == VideoChoice::LowLatency {
+                    Role::MenuItemCheckBox
+                } else {
+                    Role::MenuItemRadio
+                };
+                entries.push(
+                    local_item(label, "check", move |this, _, _, cx| {
+                        this.set_video_choice(generation, feed, video, cx);
+                    })
+                    .key(format!("quality:{video:?}"))
+                    .choice(role, selected),
+                );
             }
             return entries;
         }
@@ -925,14 +939,11 @@ impl Desktop {
                 .video_feed_commands(generation)
                 .into_iter()
                 .map(|(feed, label, selected)| {
-                    let mut entry = local_item(label, "check", move |this, _, _, cx| {
+                    local_item(label, "check", move |this, _, _, cx| {
                         this.set_video_feed(generation, feed, cx);
                     })
-                    .key(format!("feed:{feed:?}"));
-                    if let Entry::Item { choice, .. } = &mut entry {
-                        *choice = Some(selected);
-                    }
-                    entry
+                    .key(format!("feed:{feed:?}"))
+                    .choice(Role::MenuItemRadio, selected)
                 })
                 .collect();
         }
@@ -1755,9 +1766,11 @@ impl Desktop {
                 None => return,
             },
         };
-        // The integrations picker stays open: hiding one card is a step, not
-        // the end of the visit.
-        let keep_open = matches!(menu.target, MenuTarget::Integrations);
+        // Both pickers let the user adjust several settings in one visit.
+        let keep_open = matches!(
+            menu.target,
+            MenuTarget::Integrations | MenuTarget::VideoQuality(..)
+        );
         let mut activate = |this: &mut Self| {
             if !keep_open {
                 this.menu = None;
@@ -2260,6 +2273,7 @@ pub fn menu(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                 action,
             } => {
                 let _ = action;
+                let selected = choice.map(|(_, selected)| selected);
                 let element_key = format!("{}:{key}", menu.invocation);
                 let pointer_key = key.clone();
                 let keyboard_key = key.clone();
@@ -2282,13 +2296,9 @@ pub fn menu(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                 let control = div()
                     .id(SharedString::from(format!("menu-item:{element_key}")))
                     .group(SharedString::from(format!("menu-item:{element_key}")))
-                    .role(if choice.is_some() {
-                        Role::MenuItemRadio
-                    } else {
-                        Role::MenuItem
-                    })
+                    .role(choice.map_or(Role::MenuItem, |(role, _)| role))
                     .aria_label(label.clone())
-                    .when_some(choice, |control, selected| {
+                    .when_some(selected, |control, selected| {
                         control
                             .aria_toggled(selected.into())
                             .when(selected, |control| control.bg(color(SELECTED)))
@@ -2321,7 +2331,7 @@ pub fn menu(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(if choice == Some(false) {
+                    .child(if selected == Some(false) {
                         div().w(px(15.)).flex_shrink_0().into_any_element()
                     } else {
                         icon(name, 15., color(icon_color))
