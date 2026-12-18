@@ -185,6 +185,33 @@ struct Outgoing {
     choice: crate::attachments::Choice,
 }
 
+#[derive(Default)]
+struct DialogScroll {
+    handle: ScrollHandle,
+    motion: SmoothScroll,
+    drawn: bool,
+}
+
+#[derive(Default)]
+struct DialogScrolls {
+    by_id: BTreeMap<&'static str, DialogScroll>,
+}
+
+impl DialogScrolls {
+    fn open(&mut self, id: &'static str) -> (ScrollHandle, bool) {
+        let fresh = !self.by_id.contains_key(id);
+        let dialog = self.by_id.entry(id).or_default();
+        dialog.drawn = true;
+        (dialog.handle.clone(), fresh)
+    }
+
+    /// Keep covered dialogs and release closed dialogs together with their easing.
+    fn begin_frame(&mut self) {
+        self.by_id
+            .retain(|_, dialog| std::mem::take(&mut dialog.drawn));
+    }
+}
+
 pub struct Desktop {
     /// The client SDK: servers, conversations and their timelines, and what
     /// to do about what the driver reports.
@@ -193,9 +220,6 @@ pub struct Desktop {
     pub ui: BTreeMap<String, ServerUi>,
     /// What drawing derives from the timelines' messages (presentation.rs).
     pub presentation: crate::presentation::Presentation,
-    /// Servers whose connection should bring its joined channel into view
-    /// (#600): set while a connect is recent, cleared by browsing.
-    follow_join: BTreeSet<String>,
     pub history_enabled: bool,
     /// The native driver (the client's platform), for what the client does
     /// not model yet: administration, identities, settings, push-to-talk.
@@ -228,14 +252,13 @@ pub struct Desktop {
     chat_motion: SmoothScroll,
     channel_motion: SmoothScroll,
     server_motion: SmoothScroll,
-    /// The open dialog's scrolling (one dialog at a time), and which dialog
-    /// this and the previous frame showed, so a newly opened one starts at the top.
-    pub modal_scroll: ScrollHandle,
-    modal_motion: SmoothScroll,
+    dialog_scrolls: std::cell::RefCell<DialogScrolls>,
+    /// Which dialog the last frame showed, so the keys and the pointer act on
+    /// the one in front.
+    pub modal_seen: std::cell::Cell<Option<&'static str>>,
     /// Lists that scroll inside the open dialog.
     pub nested: Nested,
     pub modal_shown: std::cell::Cell<Option<&'static str>>,
-    pub modal_seen: std::cell::Cell<Option<&'static str>>,
     /// The window's rounded corners this frame (chrome::corner_radii): what paints
     /// into a window corner, like a dialog's backdrop, is rounded by them.
     pub window_corners: Corners<Pixels>,
@@ -324,6 +347,8 @@ pub struct Desktop {
     /// The message a search result opened, highlighted for a moment.
     pub jumped: Option<crate::search::Jumped>,
     pub finder: crate::finder::Finder,
+    /// The foreground auto-connection may open its saved voice channel once.
+    rejoin: Option<Rejoin>,
     pub(crate) pending_browse: Option<(String, u32)>,
     /// A rejected login waiting to reopen the server form for a retry.
     pending_retry: Option<(usize, RejectKind, String)>,
@@ -342,6 +367,10 @@ pub struct Desktop {
     pub timeline_current: std::cell::Cell<Option<crate::scrolling::Key>>,
     /// A timer to clear others' typing indicators is running.
     pub typing_timer: bool,
+    /// A timer to advance playing integration cards is running.
+    pub surface_timer: bool,
+    /// Integration cards the user hid ([`crate::integrations::SurfaceKey`]).
+    pub dismissed_surfaces: std::collections::BTreeSet<crate::integrations::SurfaceKey>,
     /// The clipboard image pasted last, and when it was last pasted.
     pasted_image: Option<(u64, std::time::Instant)>,
     drafts: BTreeMap<(String, u32), String>,
@@ -537,7 +566,6 @@ impl Desktop {
             client,
             ui,
             presentation: Default::default(),
-            follow_join: BTreeSet::new(),
             history_enabled: true,
             notes: crate::notify::start(&handle),
             driver,
@@ -564,8 +592,7 @@ impl Desktop {
             chat_motion: SmoothScroll::default(),
             channel_motion: SmoothScroll::default(),
             server_motion: SmoothScroll::default(),
-            modal_scroll: ScrollHandle::new(),
-            modal_motion: SmoothScroll::default(),
+            dialog_scrolls: Default::default(),
             nested: Nested::default(),
             modal_shown: Default::default(),
             modal_seen: Default::default(),
@@ -621,6 +648,7 @@ impl Desktop {
             search: None,
             jumped: None,
             finder: Default::default(),
+            rejoin: None,
             pending_browse: None,
             pending_retry: None,
             cache_dirty: false,
@@ -631,6 +659,8 @@ impl Desktop {
             link_focus: None,
             timeline_current: Default::default(),
             typing_timer: false,
+            surface_timer: false,
+            dismissed_surfaces: Default::default(),
             acknowledged: Vec::new(),
             pasted_image: None,
             drafts: BTreeMap::new(),
@@ -648,7 +678,17 @@ impl Desktop {
         };
         desktop.apply_appearance(window, cx);
         if !desktop.client.servers.is_empty() {
-            desktop.browse_server(0, window, cx);
+            let initial = if startup.is_none() {
+                desktop
+                    .client
+                    .servers
+                    .iter()
+                    .position(|s| s.bookmark.auto_connect)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            desktop.browse_server(initial, window, cx);
         }
         match startup {
             Some(url) => desktop.open_url(url, window, cx),
@@ -656,6 +696,12 @@ impl Desktop {
                 for index in 0..desktop.client.servers.len() {
                     if desktop.client.servers[index].bookmark.auto_connect {
                         desktop.connect_as(index, None, true);
+                        let server = &desktop.client.servers[index];
+                        if let Some(rejoin) =
+                            Rejoin::for_selection(server, desktop.client.navigation.selection())
+                        {
+                            desktop.rejoin = Some(rejoin);
+                        }
                     }
                 }
             }
@@ -882,10 +928,6 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(server) = self.client.servers.get(index) {
-            // A conversation the user opened wins over the one a connect joins.
-            self.follow_join.remove(&server.id);
-        }
         if let Some(selected) = self.client.navigation.selection().cloned() {
             // An edit in progress ends; what it replaced is the draft.
             let draft = self
@@ -911,6 +953,7 @@ impl Desktop {
             server: server.id.clone(),
             channel: id,
         };
+        self.rejoin = None;
         self.browsed(&conversation);
         self.chat_motion.cancel();
         self.anchor.reset();
@@ -1031,11 +1074,26 @@ impl Desktop {
         self.server_motion.cancel();
         self.server_scroll.scroll_to_item(slot);
     }
-    /// Direct manipulation replaces easing before the first thumb movement.
+    /// Direct manipulation replaces the easing of every dialog before the
+    /// first thumb movement.
     pub fn cancel_modal_scroll(&mut self) {
-        self.modal_motion.cancel();
+        self.cancel_dialog_scroll();
         self.nested.cancel();
     }
+    fn cancel_dialog_scroll(&mut self) {
+        for dialog in self.dialog_scrolls.get_mut().by_id.values_mut() {
+            dialog.motion.cancel();
+        }
+    }
+    pub fn dialog_scroll(&self, id: &'static str) -> (ScrollHandle, bool) {
+        self.dialog_scrolls.borrow_mut().open(id)
+    }
+
+    pub fn begin_dialog_frame(&mut self) {
+        self.modal_seen.set(self.modal_shown.take());
+        self.dialog_scrolls.get_mut().begin_frame();
+    }
+
     /// Closing the sheet retires its wheel transaction and easing.
     pub fn close_channels(&mut self) {
         if self.channels_open {
@@ -1060,14 +1118,22 @@ impl Desktop {
         let reduce_motion = cx.reduce_motion();
         match self.nested.route(list, delta, std::time::Instant::now()) {
             Scroller::List(id) => {
-                self.modal_motion.cancel();
+                self.cancel_dialog_scroll();
                 self.nested.scroll(id, event, line_height, reduce_motion);
             }
             Scroller::Dialog => {
                 self.nested.cancel_motion();
+                let Some(dialog) = self
+                    .modal_shown
+                    .get()
+                    .and_then(|id| self.dialog_scrolls.get_mut().by_id.get_mut(id))
+                else {
+                    cx.stop_propagation();
+                    return;
+                };
                 scrolling::scroll_by(
-                    &mut self.modal_motion,
-                    &self.modal_scroll,
+                    &mut dialog.motion,
+                    &dialog.handle,
                     event,
                     line_height,
                     reduce_motion,
@@ -1083,7 +1149,12 @@ impl Desktop {
             || !(self.chat_motion.active()
                 || self.channel_motion.active()
                 || self.server_motion.active()
-                || self.modal_motion.active()
+                || self
+                    .dialog_scrolls
+                    .borrow()
+                    .by_id
+                    .values()
+                    .any(|dialog| dialog.motion.active())
                 || self.nested.active())
         {
             return;
@@ -1095,11 +1166,13 @@ impl Desktop {
                 entity.update(cx, |this, cx| {
                     this.scroll_frame_pending = false;
                     this.chat_motion.shift(this.anchor.take_shift());
-                    let changed = this.chat_motion.advance(&this.scroll)
+                    let mut changed = this.chat_motion.advance(&this.scroll)
                         | this.channel_motion.advance(&this.channel_scroll)
                         | this.server_motion.advance(&this.server_scroll)
-                        | this.modal_motion.advance(&this.modal_scroll)
                         | this.nested.advance();
+                    for dialog in this.dialog_scrolls.get_mut().by_id.values_mut() {
+                        changed |= dialog.motion.advance(&dialog.handle);
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -1401,9 +1474,6 @@ impl Desktop {
     /// Connect self-muted; automatic connections at startup are deafened too,
     /// so nobody hears a session that began without the user present.
     fn connect_as(&mut self, index: usize, password: Option<String>, deafened: bool) {
-        if let Some(server) = self.client.servers.get(index) {
-            self.follow_join.insert(server.id.clone());
-        }
         self.client.connect(index, password, deafened);
     }
     /// The user's explicit reset of a server's sticky security record, then
@@ -2478,6 +2548,7 @@ impl Desktop {
         // conversation opens once the server names it; otherwise the stock
         // path's opens now.
         if let Some(id) = self.client.open_direct(index, session) {
+            self.reveal_channel(index, id);
             self.browse_channel(index, id, window, cx);
         }
         cx.notify();
@@ -2623,6 +2694,7 @@ impl Desktop {
         self.apply_updates(cx);
         self.sync_link_preview(cx);
         self.expire_typing(cx);
+        self.animate_surfaces(cx);
         self.flush_outgoing(cx);
         self.sync_call();
         self.sync_native_call();
@@ -2631,6 +2703,7 @@ impl Desktop {
     pub fn apply_updates(&mut self, cx: &mut Context<Self>) {
         for update in self.client.take_updates() {
             match update {
+                Update::Link(url) => cx.open_url(&url),
                 Update::BookmarksChanged => self.cache_dirty = true,
                 Update::BookmarksChangedNow => {
                     let bookmarks = self
@@ -2996,42 +3069,6 @@ impl Desktop {
         let (profile, writes) = (self.profile.clone(), self.server_writes.clone());
         move || writes.write(&profile, generation, &servers)
     }
-    /// Bring the channel a connection joined into view, once the server has us
-    /// in it (#600). A conversation the user opened meanwhile wins.
-    fn show_joined_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.follow_join.is_empty() {
-            return;
-        }
-        self.follow_join.retain(|id| {
-            self.client
-                .servers
-                .iter()
-                .any(|server| &server.id == id && server.status != Status::Disconnected)
-        });
-        let mut joined = Vec::new();
-        for server in &self.client.servers {
-            if !self.follow_join.contains(&server.id) {
-                continue;
-            }
-            let selected = self
-                .client
-                .navigation
-                .selection()
-                .filter(|selection| selection.server == server.id)
-                .map(|selection| selection.channel);
-            if let Some(channel) = followed_channel(server, selected) {
-                joined.push((server.id.clone(), channel, selected != Some(channel)));
-            }
-        }
-        for (server, channel, browse) in joined {
-            self.follow_join.remove(&server);
-            if let Some(index) = self.client.server_index(&server)
-                && browse
-            {
-                self.browse_channel(index, channel, window, cx);
-            }
-        }
-    }
     pub fn reconcile_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((index, kind, reason)) = self.pending_retry.take()
             && index < self.client.servers.len()
@@ -3054,6 +3091,13 @@ impl Desktop {
                 field.update(cx, |input, cx| input.focus(window, cx));
             }
         }
+        if self.pending_browse.is_none()
+            && let Some(rejoin) = &self.rejoin
+            && let Some(index) = self.client.server_index(&rejoin.server)
+            && rejoin.arrived(&self.client.servers[index])
+        {
+            self.pending_browse = Some((rejoin.server.clone(), rejoin.channel));
+        }
         if let Some((server, channel)) = self.pending_browse.take()
             && let Some(index) = self
                 .client
@@ -3061,9 +3105,9 @@ impl Desktop {
                 .iter()
                 .position(|entry| entry.id == server)
         {
+            self.reveal_channel(index, channel);
             self.browse_channel(index, channel, window, cx);
         }
-        self.show_joined_channel(window, cx);
         if self.selected_indices().is_none() && !self.client.servers.is_empty() {
             let index = self
                 .client
@@ -3079,23 +3123,6 @@ impl Desktop {
             self.browse_server(index, window, cx);
         }
     }
-}
-
-/// The channel a connection shows on its own: the one the server joined us to,
-/// while the open conversation is still the root the server was browsed at.
-fn followed_channel(server: &ServerView, selected: Option<u32>) -> Option<u32> {
-    let joined = server
-        .own_session
-        .and_then(|session| server.users.get(&session))?
-        .channel;
-    if selected.is_some_and(|selected| selected != 0 && selected != joined) {
-        return None;
-    }
-    server
-        .channels
-        .iter()
-        .any(|channel| channel.id == joined)
-        .then_some(joined)
 }
 
 /// Keep the volumes and mutes of users without a certificate while a server
@@ -3172,47 +3199,119 @@ mod server_writes_tests {
 }
 
 #[cfg(test)]
+mod dialog_scroll_tests {
+    use super::DialogScrolls;
+    use gpui_kit::{point, px};
+
+    #[test]
+    fn a_dialog_that_stays_behind_keeps_its_place() {
+        let mut scrolls = DialogScrolls::default();
+        let (settings, opened) = scrolls.open("server-dialog");
+        assert!(opened);
+        settings.set_offset(point(px(0.), px(-120.)));
+        scrolls.begin_frame();
+        scrolls.open("server-dialog");
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(opened);
+        prompt.set_offset(point(px(0.), px(-40.)));
+
+        scrolls.begin_frame();
+        let (settings, opened) = scrolls.open("server-dialog");
+        assert!(!opened);
+        assert_eq!(f32::from(settings.offset().y), -120.);
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(!opened);
+        assert_eq!(f32::from(prompt.offset().y), -40.);
+
+        // Close just the prompt for a frame, then reopen it.
+        scrolls.begin_frame();
+        scrolls.open("server-dialog");
+        scrolls.begin_frame();
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(opened);
+        assert_eq!(f32::from(prompt.offset().y), 0.);
+        assert_eq!(f32::from(scrolls.open("server-dialog").0.offset().y), -120.);
+    }
+}
+
+struct Rejoin {
+    server: String,
+    generation: u64,
+    channel: u32,
+}
+
+impl Rejoin {
+    fn for_selection(server: &ServerView, selected: Option<&Conversation>) -> Option<Self> {
+        let selected = selected?;
+        if selected.server != server.id
+            || selected.channel != 0
+            || server.status != Status::Connecting
+        {
+            return None;
+        }
+        Some(Self {
+            server: server.id.clone(),
+            generation: server.generation,
+            channel: server.bookmark.last_channel.filter(|id| *id != 0)?,
+        })
+    }
+
+    // Mumble may report us in the root before it processes the rejoin.
+    fn arrived(&self, server: &ServerView) -> bool {
+        server.generation == self.generation
+            && server.status == Status::Connected
+            && server.voice_channel() == Some(self.channel)
+            && server
+                .channels
+                .iter()
+                .any(|channel| channel.id == self.channel)
+    }
+}
+
+#[cfg(test)]
 mod join_tests {
-    use super::{ServerView, followed_channel};
-    use nuschl_core::bookmark::CachedChannel;
+    use super::{ChannelView, Conversation, Rejoin, ServerView, Status};
     use nuschl_session::{config::ServerBookmark, connection::User};
 
-    /// A server that cached the root and `Lounge`, with us in `joined`.
-    fn server_in(joined: Option<u32>) -> ServerView {
-        let mut bookmark = ServerBookmark::new("Hackspace", "localhost", 64738, "andi").unwrap();
-        bookmark.cached_channels = vec![CachedChannel {
-            id: 5,
-            parent: Some(0),
-            name: "Lounge".into(),
-            position: 1,
-        }];
+    fn connecting(port: u16) -> ServerView {
+        let mut bookmark = ServerBookmark::new("Hackspace", "localhost", port, "andi").unwrap();
+        bookmark.last_channel = Some(5);
         let mut server = ServerView::new(bookmark);
-        if let Some(channel) = joined {
-            server.own_session = Some(1);
-            server.users.insert(
-                1,
-                User {
-                    session: 1,
-                    channel,
-                    ..User::default()
-                },
-            );
-        }
+        server.status = Status::Connecting;
+        server.generation = 1;
         server
     }
 
     #[test]
-    fn a_join_into_a_cached_channel_is_shown_while_the_root_is_open() {
-        let server = server_in(Some(5));
-        assert_eq!(followed_channel(&server, None), Some(5));
-        assert_eq!(followed_channel(&server, Some(0)), Some(5));
-        // Once it is open there is nothing left to do, and a conversation the
-        // user opened meanwhile wins.
-        assert_eq!(followed_channel(&server, Some(5)), Some(5));
-        assert_eq!(followed_channel(&server, Some(7)), None);
-        // A server that joined us nowhere yet, or into a channel its tree does
-        // not know, changes nothing.
-        assert_eq!(followed_channel(&server_in(None), Some(0)), None);
-        assert_eq!(followed_channel(&server_in(Some(9)), Some(0)), None);
+    fn only_the_foreground_auto_connection_follows_its_saved_channel() {
+        let mut server = connecting(64738);
+        let other = connecting(64739);
+        let mut selected = Conversation {
+            server: server.id.clone(),
+            channel: 0,
+        };
+        let rejoin = Rejoin::for_selection(&server, Some(&selected)).unwrap();
+        assert!(Rejoin::for_selection(&other, Some(&selected)).is_none());
+        selected.channel = 7;
+        assert!(Rejoin::for_selection(&server, Some(&selected)).is_none());
+        server.status = Status::Connected;
+        server.own_session = Some(1);
+        server.users.insert(
+            1,
+            User {
+                session: 1,
+                channel: 0,
+                ..User::default()
+            },
+        );
+        assert!(!rejoin.arrived(&server));
+        server.users.get_mut(&1).unwrap().channel = 5;
+        assert!(!rejoin.arrived(&server));
+        server
+            .channels
+            .push(ChannelView::channel(5, Some(0), "Lounge".into(), 1));
+        assert!(rejoin.arrived(&server));
+        server.generation += 1;
+        assert!(!rejoin.arrived(&server));
     }
 }

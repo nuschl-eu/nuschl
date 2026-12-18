@@ -64,6 +64,29 @@ impl Navigation {
     }
 }
 
+fn channel_parents(server: &ServerState) -> HashMap<u32, Option<u32>> {
+    server
+        .channels
+        .iter()
+        .filter_map(|channel| {
+            matches!(channel.target, TextTarget::Channel(_)).then_some((channel.id, channel.parent))
+        })
+        .collect()
+}
+
+/// Removing each visited channel ends the walk at cycles and missing parents.
+fn reveal_slot(server: &mut ServerState, channel: u32) -> Option<usize> {
+    let mut parents = channel_parents(server);
+    let mut current = channel;
+    while let Some(Some(parent)) = parents.remove(&current)
+        && parents.contains_key(&parent)
+    {
+        server.set_expanded(parent, true);
+        current = parent;
+    }
+    channel_slot(server, channel)
+}
+
 /// A hidden descendant's unread count belongs on its visible collapsed
 /// ancestor. The target stays the actual conversation, so clicking can expand
 /// its ancestors and open the right text history without joining voice.
@@ -84,13 +107,7 @@ pub fn channels(server: &ServerState) -> Vec<Candidate> {
             direct += 1;
         }
     }
-    let parents: HashMap<_, _> = server
-        .channels
-        .iter()
-        .filter_map(|channel| {
-            matches!(channel.target, TextTarget::Channel(_)).then_some((channel.id, channel.parent))
-        })
-        .collect();
+    let parents = channel_parents(server);
     let mut owners = HashMap::<u32, Option<usize>>::new();
     let mut candidates = Vec::<Candidate>::new();
     let mut by_slot = HashMap::<usize, usize>::new();
@@ -308,6 +325,15 @@ fn button(lane: Lane, above: bool, hint: Hint, cx: &mut Context<Desktop>) -> Opt
 }
 
 impl Desktop {
+    pub fn reveal_channel(&mut self, index: usize, channel: u32) {
+        if let Some(server) = self.client.servers.get_mut(index)
+            && let Some(slot) = reveal_slot(server, channel)
+        {
+            self.cancel_channel_scroll();
+            self.channel_scroll.scroll_to_item(slot);
+        }
+    }
+
     pub fn jump_unread(
         &mut self,
         lane: Lane,
@@ -328,22 +354,7 @@ impl Desktop {
             self.reveal_server(slot);
             self.browse_server(index, window, cx);
         }
-        let server = &mut self.client.servers[index];
-        let parents: HashMap<_, _> = server
-            .channels
-            .iter()
-            .map(|channel| (channel.id, channel.parent))
-            .collect();
-        let mut parent = parents.get(&target.channel).copied().flatten();
-        let mut seen = HashSet::new();
-        while let Some(id) = parent.filter(|id| seen.insert(*id)) {
-            server.expansion.insert(id, true);
-            parent = parents.get(&id).copied().flatten();
-        }
-        if let Some(slot) = channel_slot(server, target.channel) {
-            self.cancel_channel_scroll();
-            self.channel_scroll.scroll_to_item(slot);
-        }
+        self.reveal_channel(index, target.channel);
         self.browse_channel(index, target.channel, window, cx);
         cx.notify();
     }
@@ -351,7 +362,7 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Target, channel_slot, channels, classify};
+    use super::{Candidate, Target, channel_slot, channels, classify, reveal_slot};
     use nuschl_client::{conversation::ConversationState, server::ServerState};
     use nuschl_core::bookmark::ServerBookmark;
 
@@ -375,13 +386,38 @@ mod tests {
         );
         assert_eq!(folded[0].target.channel, 2);
         assert_eq!(channel_slot(&server, 2), None);
-        server.expansion.insert(1, true);
+        let revealed = reveal_slot(&mut server, 2);
         let unfolded = channels(&server);
         assert_eq!(
             unfolded.iter().map(|item| item.count).collect::<Vec<_>>(),
             [3, 2]
         );
-        assert_eq!(channel_slot(&server, 2), Some(unfolded[0].slot));
+        assert_eq!(revealed, Some(unfolded[0].slot));
+    }
+
+    #[test]
+    fn revealing_a_channel_opens_only_its_parents() {
+        let bookmark = ServerBookmark::new("Test", "localhost", 64738, "andi").unwrap();
+        let mut server = ServerState::new(bookmark);
+        for (id, parent) in [(1, 0), (2, 1), (3, 2), (4, 5), (5, 4), (6, 99)] {
+            server.channels.push(ConversationState::channel(
+                id,
+                Some(parent),
+                id.to_string(),
+                0,
+            ));
+        }
+        assert_eq!(channel_slot(&server, 3), None);
+        let slot = reveal_slot(&mut server, 3).unwrap();
+        assert_eq!(channel_slot(&server, 3), Some(slot));
+        assert_eq!(server.expansion.get(&1), Some(&true));
+        assert_eq!(server.expansion.get(&2), Some(&true));
+        reveal_slot(&mut server, 4);
+        reveal_slot(&mut server, 6);
+        assert_eq!(server.expansion.get(&5), Some(&true));
+        for id in [3, 4, 6, 99] {
+            assert!(!server.expansion.contains_key(&id));
+        }
     }
     #[test]
     fn hints_count_unread_and_mentions_but_jump_to_the_nearest_item() {

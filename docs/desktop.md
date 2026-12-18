@@ -78,7 +78,8 @@ The design and its measurements: [architecture.md](architecture.md#audio-configu
 ## Channels and conversations
 
 - Click a channel to open its conversation; double-click it, or use **Join
-  channel**, to move your voice there. Ctrl+K finds a channel or person.
+  channel**, to move your voice there. Ctrl+K finds a channel or person; the
+  channel list opens that channel's parent groups and scrolls its row into view.
 - A conversation is one timeline that follows new messages at the bottom. Scrolling
   up loads older history without moving what is on screen, down to **Beginning of
   local history**; while you read further up, a pill counts new messages and jumps
@@ -90,6 +91,12 @@ The design and its measurements: [architecture.md](architecture.md#audio-configu
   Entries appear only where the server's permissions allow them.
 - Drag the channel list's edge to fit long names. Collapsed branches show how many
   people are inside; branches with people open on connect.
+- A bot's card sits between the channel list and the voice card, and the list gives
+  up the height it takes. The button at the right of the voice card's heading opens
+  the integrations picker, one checked row per card, open while several are shown
+  or hidden; a hidden card takes no room. Each card carries a listen control that
+  joins the channel the bot speaks in, a volume slider for that bot alone, and the
+  controls it publishes ([docs/integrations-kit.md](integrations-kit.md)).
 - Search (Ctrl+F) finds messages saved on this device. History and the channel
   trees survive restarts, so you can browse offline.
 
