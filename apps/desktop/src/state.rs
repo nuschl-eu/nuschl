@@ -170,6 +170,16 @@ pub struct ServerForm {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Outgoing {
+    /// Use the same conversation identity for delivery and the composer status.
+    fn matches_recipient(&self, channel: &nuschl_client::conversation::ConversationState) -> bool {
+        channel.is_direct() == self.private
+            && (!self.private
+                || channel.storage_key == self.context.0
+                || channel.direct_peer.as_ref().map(|peer| peer.instance) == self.context.1)
+    }
+}
+
 /// A sent message with attachments, waiting for its images to be prepared.
 struct Outgoing {
     /// The conversation, by server id and channel.
@@ -1890,7 +1900,7 @@ impl Desktop {
         let Some((server, _)) = self.selected_indices() else {
             return;
         };
-        // Text waits behind attachments still being prepared for this server.
+        // A server sends one attachment batch at a time.
         let server_id = &self.client.servers[server].id;
         if self.client.sending() || self.outgoing.iter().any(|batch| &batch.key.0 == server_id) {
             return;
@@ -1921,21 +1931,28 @@ impl Desktop {
     }
     /// What the open conversation's composer is waiting for, if anything.
     pub fn sending_status(&self) -> Option<String> {
-        let (server, _) = self.selected_indices()?;
-        let key = self.selected_key()?;
-        let preparing = self
-            .outgoing
-            .iter()
-            .filter(|batch| batch.key == key)
-            .flat_map(|batch| &batch.attachments)
-            .filter(|attachment| !attachment.ready())
-            .count();
-        match self.client.servers[server].outbox {
-            Some((sent, total)) => Some(format!("Sending {} of {total}…", sent + 1)),
-            None if preparing == 1 => Some("Preparing the image…".into()),
-            None if preparing > 1 => Some(format!("Preparing {preparing} images…")),
-            None => None,
+        let (server, selected) = self.selected_indices()?;
+        let server = &self.client.servers[server];
+        if let Some((sent, total)) = server.outbox {
+            return Some(format!("Sending {} of {total}…", sent + 1));
         }
+        // send_message admits one attachment batch per server.
+        let Some(batch) = self.outgoing.iter().find(|batch| batch.key.0 == server.id) else {
+            return self
+                .client
+                .sending()
+                .then(|| "The previous message is on its way…".into());
+        };
+        let target = server
+            .channels
+            .iter()
+            .find(|channel| channel.id == batch.key.1 && batch.matches_recipient(channel));
+        Some(crate::attachments::waiting_status(
+            target,
+            server.channels[selected].id,
+            &batch.attachments,
+            &self.settings,
+        ))
     }
     /// Ctrl+V with only an image on the clipboard attaches it. Holding the
     /// keys repeats the paste: the same image again within two seconds is ignored.
@@ -2407,12 +2424,7 @@ impl Desktop {
                         .map(|position| {
                             let target = server.message_target(position)?;
                             let channel = &server.channels[position];
-                            if channel.is_direct() != batch.private
-                                || (batch.private
-                                    && channel.storage_key != batch.context.0
-                                    && channel.direct_peer.as_ref().map(|peer| peer.instance)
-                                        != batch.context.1)
-                            {
+                            if !batch.matches_recipient(channel) {
                                 return Err(nuschl_core::model::RECIPIENT_UNAVAILABLE_NOTICE);
                             }
                             Ok(target)
