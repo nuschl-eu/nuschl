@@ -98,7 +98,9 @@ The design and its measurements: [architecture.md](architecture.md#audio-configu
   joins the channel the bot speaks in, a volume slider for that bot alone, and the
   controls it publishes ([docs/integrations-kit.md](integrations-kit.md)).
 - Search (Ctrl+F) finds messages saved on this device. History and the channel
-  trees survive restarts, so you can browse offline.
+  trees survive restarts, so you can browse offline. A result in a direct
+  conversation the server stores opens its saved messages, also while the other
+  person is offline; a stock direct message opens once they are online again.
 
 ### Messages
 
