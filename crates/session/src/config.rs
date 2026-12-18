@@ -756,8 +756,7 @@ impl ManagedSettings {
 /// corrupt or hostile file cannot stall startup. A map of 1024 entries with one
 /// bad value needs about 1030.
 const MAX_SETTINGS_ATTEMPTS: usize = 4096;
-/// How many earlier `.invalid` copies a start compares before writing one.
-const MAX_COPY_SCAN: usize = 8;
+const MAX_INVALID_COPIES: usize = 1000;
 
 /// The `n`th copy of `name`: `name.invalid`, then `name.invalid.1` and up.
 fn copy_name(name: &str, n: usize) -> String {
@@ -767,104 +766,63 @@ fn copy_name(name: &str, n: usize) -> String {
     }
 }
 
-/// settings.json's values without the ones this build cannot read, and the
-/// dotted paths of those (issue #46). A newer build's field, or a hand-edited
-/// wrong type, costs that value alone; the caller reports the paths and applies
-/// the fail-safe value. `None`: the file costs more pruning than startup may
-/// spend, so it is set aside whole.
+/// Keep each subtree that ClientSettings can read. Only split an object
+/// after it fails as a whole, so valid settings take one pass.
 fn readable(saved: Map<String, Value>) -> Option<(Map<String, Value>, Vec<String>)> {
     let mut prune = Prune {
-        attempts: 0,
+        remaining: MAX_SETTINGS_ATTEMPTS,
         dropped: Vec::new(),
-        gave_up: false,
     };
-    // A file with no readable value keeps its place in the folder and is
-    // reported like any other.
-    let kept = prune.object(&mut Vec::new(), saved)?;
-    prune.accepts(&[], &kept).then_some((kept, prune.dropped))
+    let mut root = Value::Object(saved);
+    if prune.keep(&mut Vec::new(), &mut root)?
+        && let Value::Object(kept) = root
+    {
+        Some((kept, prune.dropped))
+    } else {
+        None
+    }
 }
 
-/// Prunes one settings.json by asking `ClientSettings` which values it reads.
 struct Prune {
-    attempts: usize,
+    remaining: usize,
     dropped: Vec<String>,
-    gave_up: bool,
 }
 
 impl Prune {
-    /// Whether `ClientSettings` reads with `saved` as the object at `above`.
-    fn accepts(&mut self, above: &[String], saved: &Map<String, Value>) -> bool {
-        if self.gave_up {
-            return false;
+    /// Check the value in its original nesting. Exhaustion stops the whole
+    /// recovery so a partial pass can never authorize a save.
+    fn accepts(&mut self, path: &[String], value: &Value) -> Option<bool> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let mut tree = value.clone();
+        for key in path.iter().rev() {
+            tree = Value::Object(Map::from_iter([(key.clone(), tree)]));
         }
-        self.attempts += 1;
-        self.gave_up = self.attempts > MAX_SETTINGS_ATTEMPTS;
-        let mut value = Value::Object(saved.clone());
-        for key in above.iter().rev() {
-            value = Value::Object(Map::from_iter([(key.clone(), value)]));
-        }
-        serde_json::from_value::<ClientSettings>(value).is_ok()
+        Some(serde_json::from_value::<ClientSettings>(tree).is_ok())
     }
 
-    /// `saved` at `above` with every unreadable value removed, or `None` when
-    /// the object as a whole does not read and its siblings must go without it.
-    fn object(
-        &mut self,
-        above: &mut Vec<String>,
-        saved: Map<String, Value>,
-    ) -> Option<Map<String, Value>> {
-        if self.attempts > MAX_SETTINGS_ATTEMPTS {
-            return None;
+    fn keep(&mut self, path: &mut Vec<String>, value: &mut Value) -> Option<bool> {
+        if self.accepts(path, value)? {
+            return Some(true);
         }
-        if self.accepts(above, &saved) {
-            return Some(saved);
-        }
-        let mut kept = Map::new();
-        for (key, value) in saved {
-            let leaf = Map::from_iter([(key.clone(), value.clone())]);
-            // A value of a type this build reads stays; a nested object keeps
-            // the part of itself that reads.
-            let pruned = if self.accepts(above, &leaf) {
-                Some(value)
+        let Value::Object(object) = value else {
+            return Some(false);
+        };
+        for (key, mut child) in std::mem::take(object) {
+            let before = self.dropped.len();
+            path.push(key.clone());
+            if self.keep(path, &mut child)? {
+                object.insert(key, child);
             } else {
-                match value {
-                    Value::Object(inner) => {
-                        let before = self.dropped.len();
-                        above.push(key.clone());
-                        let pruned = self.object(above, inner);
-                        above.pop();
-                        match pruned.filter(|kept| !kept.is_empty()) {
-                            Some(kept) => Some(Value::Object(kept)),
-                            None => {
-                                // The subtree goes as one drop; its leaves are
-                                // part of that same value.
-                                self.dropped.truncate(before);
-                                None
-                            }
-                        }
-                    }
-                    _ => None,
-                }
-            };
-            match pruned {
-                Some(pruned) => {
-                    kept.insert(key, pruned);
-                }
-                None => self.dropped.push(with_key(above, &key)),
+                self.dropped.truncate(before);
+                self.dropped.push(path.join("."));
             }
+            path.pop();
         }
-        self.accepts(above, &kept).then_some(kept)
+        if object.is_empty() && !path.is_empty() {
+            return Some(false);
+        }
+        self.accepts(path, value)
     }
-}
-
-/// `parent.join(".") + "." + key`; a root key is its own path.
-fn with_key(parent: &[String], key: &str) -> String {
-    let mut path = parent.join(".");
-    if !path.is_empty() {
-        path.push('.');
-    }
-    path.push_str(key);
-    path
 }
 
 /// Whether managed.json's own value replaces `path` outright: a leaf at the
@@ -1662,7 +1620,7 @@ impl Profile {
                     let kept = unreadable
                         .iter()
                         .any(|path| !decided(&managed.settings, path))
-                        .then(|| self.preserve(SETTINGS_FILE, &bytes))
+                        .then(|| self.copy_target(SETTINGS_FILE, Some(&bytes)))
                         .transpose();
                     (own, unreadable, kept)
                 }
@@ -1949,37 +1907,43 @@ impl Profile {
         atomic_private_write(&path, bytes)
     }
 
-    /// The first `<name>.invalid` (`.invalid.N`) that is still free.
-    fn free_copy(&self, name: &str) -> io::Result<String> {
-        (0..1000)
-            .map(|n| copy_name(name, n))
-            .find(|candidate| fs::symlink_metadata(self.config_dir.join(candidate)).is_err())
-            .ok_or_else(|| io::Error::other("too many earlier copies"))
-    }
-
-    /// Keep `bytes` as the next `<name>.invalid` copy of a file Nuschl reads
-    /// only in part. An existing copy of the same bytes is reused, so repeated
-    /// starts do not fill the folder.
-    fn preserve(&self, name: &str, bytes: &[u8]) -> io::Result<String> {
-        for n in 0..=MAX_COPY_SCAN {
+    /// Reuse an identical settings copy even if earlier copies were removed.
+    /// A rename only needs the first available slot.
+    fn copy_target(&self, name: &str, preserve: Option<&[u8]>) -> io::Result<String> {
+        let mut free = None;
+        for n in 0..MAX_INVALID_COPIES {
             let candidate = copy_name(name, n);
             let path = self.config_dir.join(&candidate);
-            if fs::symlink_metadata(&path).is_err() {
-                break;
-            }
-            if read_bounded(&path, bytes.len() as u64).is_ok_and(|copy| copy == bytes) {
-                return Ok(candidate);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if let Some(bytes) = preserve
+                        && metadata.is_file()
+                        && metadata.len() == bytes.len() as u64
+                        && read_bounded(&path, metadata.len())? == bytes
+                    {
+                        return Ok(candidate);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if preserve.is_none() {
+                        return Ok(candidate);
+                    }
+                    free.get_or_insert(candidate);
+                }
+                Err(error) => return Err(error),
             }
         }
-        let target = self.free_copy(name)?;
-        atomic_private_write(&self.config_dir.join(&target), bytes)?;
+        let target = free.ok_or_else(|| io::Error::other("too many earlier copies"))?;
+        if let Some(bytes) = preserve {
+            atomic_private_write(&self.config_dir.join(&target), bytes)?;
+        }
         Ok(target)
     }
 
     /// Rename a file that could not be read to `<name>.invalid` (`.invalid.N`
     /// when taken), so that saving never overwrites it, and say so.
     fn set_aside(&self, name: &'static str, error: &io::Error, instead: &str) -> String {
-        let renamed = self.free_copy(name).and_then(|target| {
+        let renamed = self.copy_target(name, None).and_then(|target| {
             fs::rename(self.config_dir.join(name), self.config_dir.join(&target))?;
             Ok(target)
         });
@@ -3483,6 +3447,25 @@ mod tests {
             );
         }
         assert!(!profile.config_dir.join("settings.json.invalid.1").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_existing_backup_survives_gaps_and_repeated_starts() {
+        let (root, profile) = temporary_profile("earlier-copies");
+        for n in 0..9 {
+            write(&profile, &super::copy_name("settings.json", n), "earlier");
+        }
+        let saved = r#"{"future": 1}"#;
+        write(&profile, "settings.json", saved);
+        profile.load();
+        profile.load();
+        assert_eq!(read(&profile, "settings.json.invalid.9"), saved);
+        assert!(!profile.config_dir.join("settings.json.invalid.10").exists());
+        let gap = profile.config_dir.join("settings.json.invalid.2");
+        std::fs::remove_file(&gap).unwrap();
+        profile.load();
+        assert!(!gap.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
