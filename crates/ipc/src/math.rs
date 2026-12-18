@@ -176,15 +176,14 @@ mod supervisor {
                 process.worker.input.flush().await?;
                 read_reply::<MathResponse>(&mut process.worker.output, MAX_FRAME_BYTES, id).await
             };
-            let reply = match timeout(DEADLINE, exchange).await {
-                Ok(Ok(reply)) => reply,
-                Ok(Err(error)) => {
+            let reply = match timeout(DEADLINE, exchange)
+                .await
+                .unwrap_or(Err(Error::Timeout))
+            {
+                Ok(reply) => reply,
+                Err(error) => {
                     self.kill().await;
                     return Err(error);
-                }
-                Err(_) => {
-                    self.kill().await;
-                    return Err(Error::Timeout);
                 }
             };
             process.served += 1;
