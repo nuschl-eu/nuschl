@@ -160,6 +160,13 @@ from this wire representation. Account IDs identify registered users,
 including offline users, and must never be populated from presence/session IDs.
 Unedited model fields and unknown permission bits survive edits.
 
+The ban panel shares one outstanding query per connection across reopens.
+Each reply assigns fresh row IDs. **Remove** consumes that snapshot, sends the
+remaining entries and requests the list again. Controls become available when
+the server returns a complete list with at most 10,000 entries. Mumble sends
+whole lists, so simultaneous changes by other administrators can still race.
+Reconnect to clear an unanswered query.
+
 `AclEditorState::new(channel)` manages load, explicit reload, pre-save conflict
 checks, and post-save verification. A frontend supplies distinct request tickets
 and preserves its original connection/channel authority. It must forward only

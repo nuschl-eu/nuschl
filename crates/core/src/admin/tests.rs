@@ -612,3 +612,54 @@ fn baseline_ignores_group_set_order_but_preserves_members_flags_and_rule_order()
     changed.entries[0].grant |= 0x8000_0000;
     assert!(!draft.baseline_matches(&changed));
 }
+
+fn ban(last: u8, name: &str) -> Ban {
+    Ban {
+        address: vec![192, 0, 2, last],
+        mask: 120,
+        name: Some(name.into()),
+        hash: None,
+        reason: Some("reason".into()),
+        start: None,
+        duration: None,
+    }
+}
+
+#[test]
+fn one_removal_per_complete_reply() {
+    let mut draft = BanDraft::default();
+    let ada = ban(1, "Ada");
+    assert!(draft.request());
+    assert!(!draft.request());
+    draft.receive(vec![ada.clone(), ada.clone()], true);
+    let rows = draft.rows().unwrap();
+    let (a, b) = (rows[0].id, rows[1].id);
+    assert_ne!(a, b);
+    let update = draft.remove(a).unwrap();
+    assert_eq!(update.len(), 1);
+    assert!(draft.remove(b).is_none());
+    assert!(draft.request());
+    assert!(!draft.request());
+    draft.receive(update, true);
+    assert!(draft.remove(b).is_none());
+    let fresh = draft.rows().unwrap()[0].id;
+    assert!(draft.remove(fresh).unwrap().is_empty());
+}
+
+#[test]
+fn incomplete_and_oversized_ban_lists_are_read_only() {
+    let mut draft = BanDraft::default();
+    for (count, complete) in [
+        (1, false),
+        (MAX_BAN_UPDATE + 1, true),
+        (MAX_BAN_UPDATE, true),
+    ] {
+        assert!(draft.request());
+        draft.receive(vec![ban(1, "Ada"); count], complete);
+        let id = draft.rows().unwrap()[0].id;
+        assert_eq!(
+            draft.remove(id).map(|v| v.len()),
+            (count == MAX_BAN_UPDATE).then_some(count - 1)
+        );
+    }
+}

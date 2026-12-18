@@ -518,6 +518,16 @@ impl Desktop {
         self.menu = Some(menu);
     }
 
+    pub fn query_bans(&mut self, index: usize) {
+        let view = &mut self.client.servers[index];
+        if view.bans.request()
+            && let Err(error) = self.driver.command(&view.id, Command::QueryBans)
+        {
+            view.bans.cancel();
+            view.set_notice(error);
+        }
+    }
+
     pub fn run(&mut self, server: usize, command: Command) {
         if let Some(view) = self.client.servers.get_mut(server)
             && let Err(error) = self.driver.command(&view.id, command)
@@ -1615,8 +1625,7 @@ impl Desktop {
                     }
                     if server.may(0, perm::BAN) {
                         entries.push(item("Ban list…", "shield", move |this, index, _, _| {
-                            this.client.servers[index].bans = None;
-                            this.run(index, Command::QueryBans);
+                            this.query_bans(index);
                             this.panel = Some(Panel::Bans {
                                 server: index,
                                 origin: ActionOrigin::capture(

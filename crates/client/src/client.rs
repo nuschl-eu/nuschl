@@ -3165,7 +3165,7 @@ impl Client {
             }
             ServerEvent::ContextActions(actions) => server.context_actions = actions,
             ServerEvent::RegisteredUsers(users) => server.registered_users = Some(users),
-            ServerEvent::Bans(bans) => server.bans = Some(bans),
+            ServerEvent::Bans { bans, complete } => server.bans.receive(bans, complete),
             ServerEvent::AccountReply(reply) => server.account_reply = Some(reply),
             ServerEvent::AclReply(reply) => {
                 if let Ok(acl) = &reply.result {
@@ -3553,7 +3553,7 @@ mod tests {
     use crate::server::{CANT_SPEAK_HERE, NO_BANDWIDTH};
     use crate::{
         HistoryTicket,
-        model::{Channel, User},
+        model::{Ban, Channel, User},
         timeline::IncomingMessage,
     };
     use nuschl_core::{ChatMessage, model::permission as perm};
@@ -3918,6 +3918,41 @@ mod tests {
             Some(24_000)
         );
         assert_eq!(client.servers[0].opus_available, Some(true));
+    }
+
+    #[test]
+    fn ban_controls_expire_on_refresh_and_reconnect() {
+        let (mut client, _, id) = connected();
+        let ban = |last: u8, name: &str| Ban {
+            address: vec![192, 0, 2, last],
+            mask: 120,
+            name: Some(name.into()),
+            hash: None,
+            reason: None,
+            start: None,
+            duration: None,
+        };
+        let bans = |bans: Vec<Ban>| Input::Server {
+            server: id.clone(),
+            generation: 1,
+            event: ServerEvent::Bans {
+                bans,
+                complete: true,
+            },
+        };
+        assert!(client.servers[0].bans.request());
+        client.handle(bans(vec![ban(1, "Ada"), ban(2, "Bob")]));
+        let bob = client.servers[0].bans.rows().unwrap()[1].id;
+        assert!(client.servers[0].bans.request());
+        client.handle(bans(vec![ban(2, "Bob"), ban(3, "Cy")]));
+        let draft = &mut client.servers[0].bans;
+        assert!(draft.remove(bob).is_none());
+        let cy = draft.rows().unwrap()[1].id;
+        assert_eq!(draft.remove(cy).unwrap()[0].name.as_deref(), Some("Bob"));
+        assert!(draft.request());
+        client.servers[0].clear_acl_cache();
+        client.handle(bans(vec![ban(2, "Bob")]));
+        assert!(client.servers[0].bans.rows().is_none());
     }
 
     #[test]

@@ -588,27 +588,34 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
         Panel::Bans { server: _, origin } => {
             let server = &origin.live_index(this)?;
             let view = this.client.servers.get(*server)?;
-            let body = match &view.bans {
+            let body = match view.bans.rows() {
                 None => div()
                     .px_6()
                     .pb_6()
                     .text_sm()
                     .text_color(color(TEXT_MUTED))
-                    .child(text!("Loading…").with_id("loading"))
+                    .child(text!("Waiting for the ban list. If the server stays silent, reconnect to retry.").with_id("loading"))
                     .into_any_element(),
-                Some(bans) if bans.is_empty() => div()
+                Some([]) => div()
                     .px_6()
                     .pb_6()
                     .text_sm()
                     .text_color(color(TEXT_MUTED))
                     .child(text!("No bans.").with_id("no-bans"))
                     .into_any_element(),
-                Some(bans) => div()
+                Some(rows) => div()
                     .px_6()
                     .pb_6()
                     .flex()
                     .flex_col()
-                    .children(bans.iter().enumerate().take(1000).map(|(position, ban)| {
+                    .when(!view.bans.editable(), |panel| {
+                        panel.child(text!("Read-only. This list exceeds the update limits.").with_id("ban-limits"))
+                    })
+                    .when(rows.len() > 1000, |panel| {
+                        panel.child(text!("Showing the first 1,000 bans.").with_id("ban-count"))
+                    })
+                    .children(rows.iter().take(1000).map(|row| {
+                        let ban = &row.value;
                         let detail = [
                             ban.name.clone(),
                             ban.reason.clone(),
@@ -636,42 +643,41 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                                     .flex()
                                     .flex_col()
                                     .child(
-                                        text!(ban.address_text())
-                                            .with_id(("ban-address", position)),
+                                        text!(ban.address_text()).with_id(("ban-address", row.id)),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(color(TEXT_FAINT))
-                                            .child(text!(detail).with_id(("ban-detail", position))),
+                                            .child(text!(detail).with_id(("ban-detail", row.id))),
                                     ),
                             )
-                            .child(styled_button(
-                                ("unban", position),
+                            .when(view.bans.editable(), |line| line.child(styled_button(
+                                ("unban", row.id),
                                 "Remove",
                                 Tone::Ghost,
                                 {
                                     let origin = origin.clone();
+                                    let id = row.id;
                                     move |this, _, cx| {
                                         let Some(index) = origin.live_index(this) else {
                                             return;
                                         };
                                         origin.with_scope(this, |this| {
-                                            if let Some(bans) =
-                                                this.client.servers[index].bans.as_mut()
-                                            {
-                                                if position < bans.len() {
-                                                    bans.remove(position);
-                                                }
-                                                let bans = bans.clone();
-                                                this.run(index, Command::UpdateBans(bans));
-                                            }
+                                            let Some(bans) = this.client.servers[index]
+                                                .bans
+                                                .remove(id)
+                                            else {
+                                                return;
+                                            };
+                                            this.run(index, Command::UpdateBans(bans));
+                                            this.query_bans(index);
                                             cx.notify();
                                         });
                                     }
                                 },
                                 cx,
-                            ))
+                            )))
                     }))
                     .into_any_element(),
             };

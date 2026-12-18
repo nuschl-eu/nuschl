@@ -264,7 +264,10 @@ async fn relay_only_hides_addresses_before_presence_and_through_ban_roundtrips()
     viewer.command(Command::QueryBans).await;
     let bans = viewer
         .wait(|event| match event {
-            SessionEvent::Bans(bans) => Some(bans.clone()),
+            SessionEvent::Bans {
+                bans,
+                complete: true,
+            } => Some(bans.clone()),
             _ => None,
         })
         .await;
@@ -277,7 +280,10 @@ async fn relay_only_hides_addresses_before_presence_and_through_ban_roundtrips()
     viewer.command(Command::QueryBans).await;
     let bans = viewer
         .wait(|event| match event {
-            SessionEvent::Bans(bans) => Some(bans.clone()),
+            SessionEvent::Bans {
+                bans,
+                complete: true,
+            } => Some(bans.clone()),
             _ => None,
         })
         .await;

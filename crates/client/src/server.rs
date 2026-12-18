@@ -8,7 +8,7 @@ use crate::{
     HistorySource, SessionSecurity,
     conversation::ConversationState,
     model::{
-        Acl, Ban, ContextAction, RegisteredUser, ServerLimits, TextTarget, TransportStats, User,
+        Acl, ContextAction, RegisteredUser, ServerLimits, TextTarget, TransportStats, User,
         UserStats, permission as perm,
     },
     timeline::{Change, Message, WaitingChanges},
@@ -227,7 +227,7 @@ pub struct ServerState {
     /// Users heard speaking with CELT/Speex, which Nuschl cannot play.
     pub legacy_voice: BTreeSet<u32>,
     pub registered_users: Option<Vec<RegisteredUser>>,
-    pub bans: Option<Vec<Ban>>,
+    pub bans: nuschl_core::admin::BanDraft,
     pub acl: Option<Acl>,
     /// Only correlated responses can initialize/validate an administrative draft.
     pub acl_reply: Option<nuschl_core::admin::AclReply>,
@@ -352,7 +352,7 @@ impl ServerState {
             stats: BTreeMap::new(),
             legacy_voice: BTreeSet::new(),
             registered_users: None,
-            bans: None,
+            bans: Default::default(),
             acl: None,
             acl_reply: None,
             account_reply: None,
@@ -372,6 +372,8 @@ impl ServerState {
     }
 
     pub(crate) fn clear_acl_cache(&mut self) {
+        self.bans.cancel();
+        self.registered_users = None;
         self.permission_queries.clear();
         self.acl = None;
         self.acl_reply = None;

@@ -1009,7 +1009,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 SessionEvent::Suggest { push_to_talk, positional, minimum_version } => json!({"kind":"suggest", "push_to_talk":push_to_talk, "positional":positional, "minimum_version":minimum_version}),
                 SessionEvent::ContextActions(actions) => json!({"kind":"context_actions", "actions":actions}),
                 SessionEvent::RegisteredUsers(users) => json!({"kind":"registered_users", "users":users}),
-                SessionEvent::Bans(bans) => json!({"kind":"bans", "bans":bans}),
+                SessionEvent::Bans {bans,..} => json!({"kind":"bans", "bans":bans}),
                 SessionEvent::Acl(acl) => json!({"kind":"acl", "acl":acl}),
                 SessionEvent::AccountReply(reply) => match reply.result {
                     Ok(account) => json!({"kind":"account_reply","request":reply.request,"account":account}),

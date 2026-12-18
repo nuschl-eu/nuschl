@@ -4,7 +4,7 @@
 //! Row keys belong to one draft lifetime and are never reused, including after
 //! explicit reload. Account IDs refer to the registered-user database, not to
 //! online sessions. Wire correlation and connection authority belong to adapters.
-use crate::model::{Acl, AclEntry, AclGroup, permission};
+use crate::model::{Acl, AclEntry, AclGroup, Ban, permission};
 
 /// What Mumble's channel password admits: `#<password>` is granted these and
 /// `@all` denied them, in two local rules that apply in the channel only.
@@ -38,6 +38,76 @@ fn is_password_lock(entry: &AclEntry) -> bool {
 }
 
 pub type RowId = u64;
+
+/// Maximum number of entries in a whole-list update.
+pub const MAX_BAN_UPDATE: usize = 10_000;
+
+/// Mumble sends whole ban lists. Keep a single query outstanding per connection
+/// and give each reply fresh row IDs, even when two entries look identical.
+#[derive(Clone, Debug, Default)]
+pub struct BanDraft {
+    next: RowId,
+    pending: bool,
+    rows: Option<Vec<Row<Ban>>>,
+    editable: bool,
+}
+
+impl BanDraft {
+    pub fn request(&mut self) -> bool {
+        self.rows = None;
+        self.editable = false;
+        !std::mem::replace(&mut self.pending, true)
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = false;
+        self.rows = None;
+        self.editable = false;
+    }
+
+    pub fn receive(&mut self, bans: Vec<Ban>, complete: bool) {
+        if !std::mem::take(&mut self.pending) {
+            self.cancel();
+            return;
+        }
+        self.editable = complete && bans.len() <= MAX_BAN_UPDATE;
+        self.rows = Some(
+            bans.into_iter()
+                .map(|value| {
+                    self.next = self.next.checked_add(1).expect("ban row ID exhausted");
+                    Row {
+                        id: self.next,
+                        value,
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    pub fn rows(&self) -> Option<&[Row<Ban>]> {
+        self.rows.as_deref()
+    }
+
+    pub fn editable(&self) -> bool {
+        self.editable
+    }
+
+    /// Consume the entire snapshot so the next edit requires a fresh reply.
+    pub fn remove(&mut self, id: RowId) -> Option<Vec<Ban>> {
+        if !self.editable || !self.rows()?.iter().any(|row| row.id == id) {
+            return None;
+        }
+        self.editable = false;
+        Some(
+            self.rows
+                .take()?
+                .into_iter()
+                .filter(|row| row.id != id)
+                .map(|row| row.value)
+                .collect(),
+        )
+    }
+}
 
 /// A locally correlated response. The legacy wire carries no request ID.
 #[derive(Clone, Debug)]

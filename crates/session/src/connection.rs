@@ -314,7 +314,10 @@ pub enum SessionEvent {
     },
     ContextActions(Vec<ContextAction>),
     RegisteredUsers(Vec<RegisteredUser>),
-    Bans(Vec<Ban>),
+    Bans {
+        bans: Vec<Ban>,
+        complete: bool,
+    },
     Acl(Acl),
     AclReply(AclReply),
     AccountReply(AccountReply),
@@ -3434,25 +3437,33 @@ impl State {
                     ..Default::default()
                 },
             ),
-            Command::UpdateBans(bans) => self.queue(
-                kind::BAN_LIST,
-                &proto::BanList {
-                    bans: bans
-                        .into_iter()
-                        .take(10_000)
-                        .map(|ban| proto::ban_list::BanEntry {
-                            address: ban.address,
-                            mask: ban.mask,
-                            name: ban.name,
-                            hash: ban.hash,
-                            reason: ban.reason,
-                            start: ban.start,
-                            duration: ban.duration,
-                        })
-                        .collect(),
-                    query: Some(false),
-                },
-            ),
+            Command::UpdateBans(bans) => {
+                if bans.len() > nuschl_core::admin::MAX_BAN_UPDATE {
+                    return emit(
+                        events,
+                        SessionEvent::Notice("Ban list exceeds the update limit.".into()),
+                    )
+                    .await;
+                }
+                self.queue(
+                    kind::BAN_LIST,
+                    &proto::BanList {
+                        bans: bans
+                            .into_iter()
+                            .map(|ban| proto::ban_list::BanEntry {
+                                address: ban.address,
+                                mask: ban.mask,
+                                name: ban.name,
+                                hash: ban.hash,
+                                reason: ban.reason,
+                                start: ban.start,
+                                duration: ban.duration,
+                            })
+                            .collect(),
+                        query: Some(false),
+                    },
+                )
+            }
             Command::QueryAcl(channel) => self.query_acl(channel, None, events).await?,
             Command::QueryAclDraft { channel, request } => {
                 self.query_acl(channel, Some(request), events).await?
@@ -4681,25 +4692,26 @@ impl State {
             }
             kind::BAN_LIST => {
                 let list: proto::BanList = decode(&frame)?;
-                emit(
-                    events,
-                    SessionEvent::Bans(
-                        list.bans
-                            .into_iter()
-                            .take(100_000)
-                            .map(|ban| Ban {
-                                address: ban.address,
-                                mask: ban.mask,
-                                name: ban.name.map(|text| bounded(text, 512)),
-                                hash: ban.hash.map(|text| bounded(text, 128)),
-                                reason: ban.reason.map(|text| bounded(text, 1024)),
-                                start: ban.start.map(|text| bounded(text, 64)),
-                                duration: ban.duration,
-                            })
-                            .collect(),
-                    ),
-                )
-                .await?;
+                let mut complete = list.bans.len() <= 100_000;
+                let mut field = |text: String, limit| {
+                    complete &= text.len() <= limit;
+                    bounded(text, limit)
+                };
+                let bans = list
+                    .bans
+                    .into_iter()
+                    .take(100_000)
+                    .map(|ban| Ban {
+                        address: ban.address,
+                        mask: ban.mask,
+                        name: ban.name.map(|text| field(text, 512)),
+                        hash: ban.hash.map(|text| field(text, 128)),
+                        reason: ban.reason.map(|text| field(text, 1024)),
+                        start: ban.start.map(|text| field(text, 64)),
+                        duration: ban.duration,
+                    })
+                    .collect();
+                emit(events, SessionEvent::Bans { bans, complete }).await?;
             }
             kind::ACL => {
                 let acl: proto::Acl = decode(&frame)?;
@@ -7127,6 +7139,43 @@ mod tests {
             .unwrap();
         assert!(!state.channels[&1].links.contains(&2));
         drain(&mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn ban_updates_require_the_entire_list() {
+        let mut state = State {
+            own_session: Some(7),
+            ..State::default()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        state
+            .handle(
+                frame(
+                    kind::BAN_LIST,
+                    proto::BanList {
+                        bans: vec![proto::ban_list::BanEntry {
+                            reason: Some("é".repeat(513)),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let Some(SessionEvent::Bans { bans, complete }) = rx.recv().await else {
+            panic!()
+        };
+        assert!(!complete);
+        assert_eq!(bans[0].reason.as_ref().unwrap().len(), 1024);
+        let oversized = vec![bans[0].clone(); nuschl_core::admin::MAX_BAN_UPDATE + 1];
+        state
+            .command(Command::UpdateBans(oversized), &tx)
+            .await
+            .unwrap();
+        assert!(state.outbound.is_empty());
+        assert!(matches!(rx.recv().await, Some(SessionEvent::Notice(_))));
     }
 
     #[tokio::test]
