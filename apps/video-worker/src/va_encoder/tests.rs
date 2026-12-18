@@ -341,3 +341,50 @@ fn decoders_show_the_picture_size() -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// Reuse the hardware encoder at a higher cadence, including the first
+/// interframes after the new sequence header.
+#[test]
+#[ignore = "requires a host DRM render node with VA-API AV1 encode and decode"]
+fn high_refresh_switch_decodes_in_both_receivers() -> Result<(), Error> {
+    for (width, height, fps, bitrate) in [
+        (3440, 1440, 100, 50_000_000),
+        (3840, 2160, 120, 100_000_000),
+    ] {
+        let mut run = run(width, height, 30, 4_000_000, Layering::L1T3, true)?;
+        let mut picture = camera(0, run.width, run.height);
+        let mut units = Vec::new();
+        // Two consecutive keyframes can spend the current upload credit.
+        // Require two more interframes within a second of simulated motion.
+        for frame in 0..=u64::from(fps) {
+            if frame == 1 {
+                run.encoder.set_limits(fps, bitrate);
+            }
+            picture.y.rotate_left(2 * run.width);
+            picture.uv.rotate_left(run.width);
+            let input = run.encoder.backend().input(&picture)?;
+            let time = Duration::from_secs(frame) / u32::from(fps);
+            let encoded = run.encoder.encode(&input, time)?;
+            if frame < 2 {
+                assert!(encoded.as_ref().is_some_and(|frame| frame.keyframe));
+            }
+            if let Some(encoded) = encoded {
+                assert_eq!(encoded.keyframe, frame < 2);
+                units.push(encoded.data);
+                if units.len() == 4 {
+                    eprintln!(
+                        "{width} × {height} at {fps} fps, fourth frame at {time:?}, driver tile size bytes {:?}",
+                        run.encoder.backend().tile_size_bytes
+                    );
+                    break;
+                }
+            }
+        }
+        assert_eq!(units.len(), 4);
+        for hardware in [false, true] {
+            let shown = crate::decode::shown_sizes(hardware, Source::Screen, &units)?;
+            assert_eq!(shown, [(width, height); 4], "hardware {hardware}");
+        }
+    }
+    Ok(())
+}

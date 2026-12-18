@@ -26,6 +26,8 @@ pub struct Sequence {
     /// `seq_level_idx` (Annex A.3).
     pub level: u8,
     pub high_tier: bool,
+    pub(crate) max_fps: u16,
+    max_bitrate: u32,
     /// Width of the tile size field when a frame uses two rows.
     tile_size_bytes: Option<u8>,
     /// Whether frames choose screen content tools (palette, intra block copy).
@@ -51,20 +53,27 @@ impl Sequence {
             layers,
             level: level(width, height, fps, 0).0,
             high_tier: false,
+            max_fps: fps,
+            max_bitrate: 0,
             tile_size_bytes: None,
             screen,
         })
     }
 
-    /// Widens the sequence's envelope as the capture rate rises. Returns
-    /// whether the next frame needs a new sequence header.
+    /// Track the peak frame rate and bitrate. Return true when the next
+    /// frame needs a new sequence header.
     pub(crate) fn expand(&mut self, fps: u16, bitrate: u32, tile_size_bytes: Option<u8>) -> bool {
-        let current = (self.level, self.high_tier);
-        let next = current.max(level(self.width, self.height, fps, bitrate));
-        let tiles =
-            self.tile_size_bytes.or(tile_size_bytes
-                .filter(|size| (1..=4).contains(size) && self.height.div_ceil(64) > 1));
-        let changed = current != next || tiles != self.tile_size_bytes;
+        // A faster capture and a larger upload budget can arrive on separate
+        // frames. Cover both peaks to avoid repeated changes during recovery.
+        if fps <= self.max_fps && bitrate <= self.max_bitrate {
+            return false;
+        }
+        self.max_fps = self.max_fps.max(fps);
+        self.max_bitrate = self.max_bitrate.max(bitrate);
+        let next = level(self.width, self.height, self.max_fps, self.max_bitrate);
+        let tiles = tile_size_bytes
+            .filter(|size| self.max_fps > 60 && self.height > 64 && (1..=4).contains(size));
+        let changed = next != (self.level, self.high_tier) || tiles != self.tile_size_bytes;
         (self.level, self.high_tier) = next;
         self.tile_size_bytes = tiles;
         changed
@@ -163,8 +172,7 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// A frame header OBU, or with `tiles` a frame OBU carrying the frame's one
-    /// tile.
+    /// A frame header OBU, or a frame OBU carrying the supplied tile group.
     pub fn obu(&self, sequence: &Sequence, tiles: Option<&[u8]>) -> Vec<u8> {
         let mut bits = Bits::default();
         self.write(sequence, &mut bits);
@@ -321,18 +329,18 @@ fn significant_bits(value: u16) -> u32 {
 
 /// The lowest level and tier that hold the sequence (AV1 Annex A.3).
 fn level(width: u16, height: u16, fps: u16, bitrate: u32) -> (u8, bool) {
-    // seq_level_idx, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate, MainMbps, HighMbps
+    // seq_level_idx, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate, Main and High kbit/s
     const LEVELS: [(u8, u64, u16, u16, u64, u32, u32); 10] = [
-        (0, 147_456, 2048, 1152, 4_423_680, 1, 0),
-        (1, 278_784, 2816, 1584, 8_363_520, 3, 0),
-        (4, 665_856, 4352, 2448, 19_975_680, 6, 0),
-        (5, 1_065_024, 5504, 3096, 31_950_720, 10, 0),
-        (8, 2_359_296, 6144, 3456, 70_778_880, 12, 30),
-        (9, 2_359_296, 6144, 3456, 141_557_760, 20, 50),
-        (12, 8_912_896, 8192, 4352, 267_386_880, 30, 100),
-        (13, 8_912_896, 8192, 4352, 534_773_760, 40, 160),
-        (14, 8_912_896, 8192, 4352, 1_069_547_520, 60, 240),
-        (16, 35_651_584, 16384, 8704, 1_069_547_520, 60, 240),
+        (0, 147_456, 2048, 1152, 4_423_680, 1_500, 0),
+        (1, 278_784, 2816, 1584, 8_363_520, 3_000, 0),
+        (4, 665_856, 4352, 2448, 19_975_680, 6_000, 0),
+        (5, 1_065_024, 5504, 3096, 31_950_720, 10_000, 0),
+        (8, 2_359_296, 6144, 3456, 70_778_880, 12_000, 30_000),
+        (9, 2_359_296, 6144, 3456, 141_557_760, 20_000, 50_000),
+        (12, 8_912_896, 8192, 4352, 267_386_880, 30_000, 100_000),
+        (13, 8_912_896, 8192, 4352, 534_773_760, 40_000, 160_000),
+        (14, 8_912_896, 8192, 4352, 1_069_547_520, 60_000, 240_000),
+        (16, 35_651_584, 16384, 8704, 1_069_547_520, 60_000, 240_000),
     ];
     let picture = u64::from(width) * u64::from(height);
     LEVELS
@@ -342,10 +350,10 @@ fn level(width: u16, height: u16, fps: u16, bitrate: u32) -> (u8, bool) {
                 && width <= max_width
                 && height <= max_height
                 && picture * u64::from(fps) <= rate
-                && bitrate <= main.max(high) * 1_000_000
+                && bitrate <= main.max(high) * 1_000
         })
         .map_or((31, false), |&(index, _, _, _, _, main, _)| {
-            (index, bitrate > main * 1_000_000)
+            (index, bitrate > main * 1_000)
         })
 }
 
@@ -355,6 +363,10 @@ mod tests {
 
     #[test]
     fn levels_follow_size_and_rate() {
+        assert_eq!(level(320, 180, 30, 1_500_000), (0, false));
+        assert_eq!(level(320, 180, 30, 1_500_001), (1, false));
+        assert_eq!(level(1920, 1080, 30, 12_000_000), (8, false));
+        assert_eq!(level(1920, 1080, 30, 12_000_001), (8, true));
         assert_eq!(level(1280, 720, 30, 0), (5, false));
         assert_eq!(level(1920, 1080, 30, 0), (8, false));
         assert_eq!(level(1920, 1080, 60, 0), (9, false));
@@ -377,6 +389,16 @@ mod tests {
         assert!(!sequence.expand(30, 4_000_000, None));
         assert_eq!(sequence.obu(), high);
         assert_eq!(sequence.tile_rows(), Some([17, 17]));
+    }
+
+    #[test]
+    fn separate_rate_peaks_share_one_stable_header_on_single_tile_drivers() {
+        let mut sequence = Sequence::new(3840, 2160, 30, 3, true).unwrap();
+        assert!(sequence.expand(30, 100_000_000, None));
+        assert!(sequence.expand(120, 4_000_000, None));
+        assert_eq!((sequence.level, sequence.high_tier), (14, true));
+        assert_eq!(sequence.tile_rows(), None);
+        assert!(!sequence.expand(120, 100_000_000, None));
     }
 
     #[test]

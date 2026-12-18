@@ -134,6 +134,27 @@ pub fn receive(request: usize, decode: usize, network: usize, policy: usize) -> 
     request.min(decode).min(network).min(policy)
 }
 
+/// Maximum wire rate reserved for a native screen share's system audio.
+pub const SHARED_AUDIO_BPS: u64 = 256_000;
+
+/// Keep at least half the media budget available for video. Recovery frames
+/// also give the upload estimator traffic to measure after congestion.
+pub fn shared_audio_rate(media_bps: u64) -> u64 {
+    SHARED_AUDIO_BPS.min(media_bps / 2)
+}
+
+/// Native call video payload after transport headroom, shared audio and headers.
+pub fn video_payload_rate(upload_bps: u64, sharing_audio: bool) -> u64 {
+    let media = upload_bps.saturating_mul(4) / 5;
+    let audio = if sharing_audio {
+        shared_audio_rate(media)
+    } else {
+        0
+    };
+    let video = media - audio;
+    video - video.div_ceil(10)
+}
+
 /// A publisher's targets for its screen and its camera (§5.3): min(upload × 0.85,
 /// largest demand), the screen first. A demand is the tier asked of that source,
 /// `None` for a source it does not publish.
@@ -287,6 +308,14 @@ mod tests {
         assert_eq!(receive(3, 3, 1, 3), 1);
         assert_eq!(receive(0, 3, 3, 3), 0);
         assert_eq!(receive(3, 3, 3, 2), 2);
+    }
+
+    #[test]
+    fn video_payload_follows_the_shared_audio_reservation() {
+        assert_eq!(video_payload_rate(5_000_000, false), 3_600_000);
+        assert_eq!(video_payload_rate(5_000_000, true), 3_369_600);
+        assert_eq!(video_payload_rate(316_400, true), 113_904);
+        assert_eq!(video_payload_rate(0, true), 0);
     }
 
     #[test]
