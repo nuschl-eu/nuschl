@@ -185,43 +185,30 @@ struct Outgoing {
     choice: crate::attachments::Choice,
 }
 
-/// One dialog's scrolling: its handle, and the easing a wheel run gives it.
 #[derive(Default)]
 struct DialogScroll {
     handle: ScrollHandle,
     motion: SmoothScroll,
+    drawn: bool,
 }
 
-/// The dialogs' scrolling, by dialog id. A dialog that stays behind keeps its
-/// own handle and easing; a dialog the last frame did not draw starts at the
-/// top when it comes to the front.
 #[derive(Default)]
 struct DialogScrolls {
     by_id: BTreeMap<&'static str, DialogScroll>,
-    /// The ids the last frame drew, and the ids this frame has drawn so far.
-    drawn: BTreeSet<&'static str>,
-    drawing: BTreeSet<&'static str>,
 }
 
 impl DialogScrolls {
-    /// The scrolling of the dialog `id` for this frame.
-    fn open(&mut self, id: &'static str) -> ScrollHandle {
-        let fresh = !self.drawn.contains(id);
+    fn open(&mut self, id: &'static str) -> (ScrollHandle, bool) {
+        let fresh = !self.by_id.contains_key(id);
         let dialog = self.by_id.entry(id).or_default();
-        if fresh {
-            dialog.handle.set_offset(point(px(0.), px(0.)));
-        }
-        self.drawing.insert(id);
-        dialog.handle.clone()
+        dialog.drawn = true;
+        (dialog.handle.clone(), fresh)
     }
-    /// Whether the last frame drew the dialog `id`.
-    fn drawn_before(&self, id: &'static str) -> bool {
-        self.drawn.contains(id)
-    }
-    /// What this frame drew becomes what the last frame drew.
-    fn settle(&mut self) {
-        std::mem::swap(&mut self.drawn, &mut self.drawing);
-        self.drawing.clear();
+
+    /// Keep covered dialogs and release closed dialogs together with their easing.
+    fn begin_frame(&mut self) {
+        self.by_id
+            .retain(|_, dialog| std::mem::take(&mut dialog.drawn));
     }
 }
 
@@ -265,9 +252,6 @@ pub struct Desktop {
     chat_motion: SmoothScroll,
     channel_motion: SmoothScroll,
     server_motion: SmoothScroll,
-    /// Each dialog's scrolling, by dialog id (`DialogScrolls`). Nothing that
-    /// borrows this map may run under the borrow: the calls below touch only a
-    /// dialog's own handle, whose offset changes never re-enter here.
     dialog_scrolls: std::cell::RefCell<DialogScrolls>,
     /// Which dialog the last frame showed, so the keys and the pointer act on
     /// the one in front.
@@ -1077,28 +1061,19 @@ impl Desktop {
         self.nested.cancel();
     }
     fn cancel_dialog_scroll(&mut self) {
-        for dialog in self.dialog_scrolls.borrow_mut().by_id.values_mut() {
+        for dialog in self.dialog_scrolls.get_mut().by_id.values_mut() {
             dialog.motion.cancel();
         }
     }
-    /// The scrolling of the dialog `id`, for drawing it: its own handle, at the
-    /// top when the last frame did not draw it.
-    pub fn dialog_scroll(&self, id: &'static str) -> ScrollHandle {
+    pub fn dialog_scroll(&self, id: &'static str) -> (ScrollHandle, bool) {
         self.dialog_scrolls.borrow_mut().open(id)
     }
-    /// Whether the last frame drew the dialog `id`, so this one starts it.
-    pub fn dialog_is_new(&self, id: &'static str) -> bool {
-        !self.dialog_scrolls.borrow().drawn_before(id)
+
+    pub fn begin_dialog_frame(&mut self) {
+        self.modal_seen.set(self.modal_shown.take());
+        self.dialog_scrolls.get_mut().begin_frame();
     }
-    /// Close the frame: the dialogs it drew are the ones the next frame keeps.
-    pub fn settle_dialogs(&mut self) {
-        self.dialog_scrolls.borrow_mut().settle();
-    }
-    /// The dialog a wheel moves: the one that drew itself last this frame, so a
-    /// prompt over Settings scrolls the prompt.
-    fn front_dialog(&self) -> Option<&'static str> {
-        self.modal_shown.get()
-    }
+
     /// Closing the sheet retires its wheel transaction and easing.
     pub fn close_channels(&mut self) {
         if self.channels_open {
@@ -1128,12 +1103,14 @@ impl Desktop {
             }
             Scroller::Dialog => {
                 self.nested.cancel_motion();
-                let Some(front) = self.front_dialog() else {
+                let Some(dialog) = self
+                    .modal_shown
+                    .get()
+                    .and_then(|id| self.dialog_scrolls.get_mut().by_id.get_mut(id))
+                else {
                     cx.stop_propagation();
                     return;
                 };
-                let mut dialogs = self.dialog_scrolls.borrow_mut();
-                let dialog = dialogs.by_id.entry(front).or_default();
                 scrolling::scroll_by(
                     &mut dialog.motion,
                     &dialog.handle,
@@ -1173,7 +1150,7 @@ impl Desktop {
                         | this.channel_motion.advance(&this.channel_scroll)
                         | this.server_motion.advance(&this.server_scroll)
                         | this.nested.advance();
-                    for dialog in this.dialog_scrolls.borrow_mut().by_id.values_mut() {
+                    for dialog in this.dialog_scrolls.get_mut().by_id.values_mut() {
                         changed |= dialog.motion.advance(&dialog.handle);
                     }
                     if changed {
@@ -3200,21 +3177,30 @@ mod dialog_scroll_tests {
     #[test]
     fn a_dialog_that_stays_behind_keeps_its_place() {
         let mut scrolls = DialogScrolls::default();
-        // A frame with the settings dialog alone, scrolled down.
-        let settings = scrolls.open("server-dialog");
+        let (settings, opened) = scrolls.open("server-dialog");
+        assert!(opened);
         settings.set_offset(point(px(0.), px(-120.)));
-        scrolls.settle();
-        // Two frames with a prompt over it: the prompt comes and the settings
-        // dialog keeps its place, and the prompt starts at the top.
-        for _ in 0..2 {
-            scrolls.open("server-dialog");
-            let prompt = scrolls.open("prompt-dialog");
-            assert_eq!(f32::from(prompt.offset().y), 0.);
-            scrolls.settle();
-        }
-        assert_eq!(f32::from(scrolls.open("server-dialog").offset().y), -120.);
-        // A dialog the last frame did not draw starts at the top.
-        scrolls.settle();
-        assert_eq!(f32::from(scrolls.open("prompt-dialog").offset().y), 0.);
+        scrolls.begin_frame();
+        scrolls.open("server-dialog");
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(opened);
+        prompt.set_offset(point(px(0.), px(-40.)));
+
+        scrolls.begin_frame();
+        let (settings, opened) = scrolls.open("server-dialog");
+        assert!(!opened);
+        assert_eq!(f32::from(settings.offset().y), -120.);
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(!opened);
+        assert_eq!(f32::from(prompt.offset().y), -40.);
+
+        // Close just the prompt for a frame, then reopen it.
+        scrolls.begin_frame();
+        scrolls.open("server-dialog");
+        scrolls.begin_frame();
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(opened);
+        assert_eq!(f32::from(prompt.offset().y), 0.);
+        assert_eq!(f32::from(scrolls.open("server-dialog").0.offset().y), -120.);
     }
 }

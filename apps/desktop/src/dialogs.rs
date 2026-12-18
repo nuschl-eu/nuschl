@@ -337,8 +337,7 @@ pub fn modal(
     close: impl Fn(&mut Desktop) + 'static,
 ) -> AnyElement {
     this.modal_shown.set(Some(id));
-    let opened = this.dialog_is_new(id);
-    let scroll = this.dialog_scroll(id);
+    let (scroll, opened) = this.dialog_scroll(id);
     if opened {
         tracing::debug!(dialog = id, "reset dialog scroll");
         this.nested.forget_all();
