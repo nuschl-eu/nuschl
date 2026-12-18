@@ -1792,12 +1792,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_transient_room_share_dip_keeps_the_active_base_layer() {
+    async fn screen_with_two_viewers(room_bitrate: u64) -> Core {
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let socket = Arc::new(UdpSocket::bind(address).await.unwrap());
         let config = Arc::new(Config {
-            room_bitrate: 12_000,
+            room_bitrate,
             ..Config::default()
         });
         let mut core = Core::new(config, socket, None, None).unwrap();
@@ -1825,54 +1824,89 @@ mod tests {
         let mid = Mid::from("screen");
         core.peers.get_mut(&1).unwrap().screens.push(mid);
         core.add_source(1, mid, MediaKind::Video);
+        core
+    }
 
-        let send = |core: &mut Core, seq: u8, key, payload, millis, stall_one_queue| {
-            let elapsed = Duration::from_millis(millis);
-            let timestamp = millis * 90;
-            let descriptor = if key {
-                vec![0xc0, 0, seq, 0x80, 0, 0x3a, 0x40, 0]
-            } else {
-                vec![0xc1, 0, seq]
-            };
-            let layers = &mut core.peers.get_mut(&1).unwrap().sources[0]
-                .video
-                .as_mut()
-                .unwrap()
-                .layers;
-            let frame = layers
-                .packet(&descriptor, payload, timestamp, elapsed)
-                .unwrap();
-            let targets = Some((layers.generation(), layers.lowest()));
-            core.quality(now + elapsed);
-            let room = &mut core.rooms.get_mut(&room).unwrap().budget;
-            [2, 3].map(|id| {
-                let peer = core.peers.get_mut(&id).unwrap();
-                let arrival = quality::Arrival {
-                    frame: Some(Some(frame)),
-                    video: true,
-                    seq: u64::from(seq),
-                    timestamp,
-                    marker: true,
-                    payload,
-                    cost: (payload + PACKET_OVERHEAD) as u64,
-                    bound: quality::QUEUE_BOUND,
-                    can_request: true,
-                    targets,
-                };
-                let (out, keyframe) = peer.forwards[0].view.admit(
-                    &arrival,
-                    Some(&QueueSample {
-                        at: now + elapsed,
-                        stalled: stall_one_queue && id == 2,
-                    }),
-                    peer.estimate,
-                    [&mut peer.budget, room],
-                    Some((&mut core.host_budget, VideoLimit::SfuHost)),
-                    now + elapsed,
-                );
-                (out.is_some(), keyframe)
-            })
+    fn send(
+        core: &mut Core,
+        seq: u64,
+        key: bool,
+        payload: usize,
+        millis: u64,
+        stall_one_queue: bool,
+    ) -> [(bool, bool); 2] {
+        let now = core.origin;
+        let room = core.peers[&1].room;
+        let [hi, lo] = (seq as u16).to_be_bytes();
+        let elapsed = Duration::from_millis(millis);
+        let timestamp = millis * 90;
+        let descriptor = if key {
+            vec![0xc0, hi, lo, 0x80, 0, 0x3a, 0x40, 0]
+        } else {
+            vec![0xc1, hi, lo]
         };
+        let layers = &mut core.peers.get_mut(&1).unwrap().sources[0]
+            .video
+            .as_mut()
+            .unwrap()
+            .layers;
+        let frame = layers
+            .packet(&descriptor, payload, timestamp, elapsed)
+            .unwrap();
+        let targets = Some((layers.generation(), layers.lowest()));
+        core.quality(now + elapsed);
+        let room = &mut core.rooms.get_mut(&room).unwrap().budget;
+        [2, 3].map(|id| {
+            let Some(peer) = core.peers.get_mut(&id) else {
+                return (false, false);
+            };
+            let arrival = quality::Arrival {
+                frame: Some(Some(frame)),
+                video: true,
+                seq,
+                timestamp,
+                marker: true,
+                payload,
+                cost: (payload + PACKET_OVERHEAD) as u64,
+                bound: quality::QUEUE_BOUND,
+                can_request: true,
+                targets,
+            };
+            let (out, keyframe) = peer.forwards[0].view.admit(
+                &arrival,
+                Some(&QueueSample {
+                    at: now + elapsed,
+                    stalled: stall_one_queue && id == 2,
+                }),
+                peer.estimate,
+                [&mut peer.budget, room],
+                Some((&mut core.host_budget, VideoLimit::SfuHost)),
+                now + elapsed,
+            );
+            (out.is_some(), keyframe)
+        })
+    }
+
+    #[tokio::test]
+    async fn the_remaining_viewer_keeps_receiving_across_frame_number_wrap() {
+        let mut core = screen_with_two_viewers(12_000_000).await;
+        for seq in 0..70_000u64 {
+            if seq == 32_000 {
+                core.remove(3, None);
+            }
+            let key = seq.is_multiple_of(300) || matches!(seq, 32_768 | 65_536);
+            let delivered = send(&mut core, seq, key, 500, seq * 1000 / 30, false);
+            assert_eq!(delivered[0], (true, false), "frame {seq}");
+            if seq < 32_000 {
+                assert_eq!(delivered[1], (true, false), "second viewer, frame {seq}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transient_room_share_dip_keeps_the_active_base_layer() {
+        let mut core = screen_with_two_viewers(12_000).await;
+        let now = core.origin;
         let forwarded = [(true, false); 2];
         let stopped = [(false, false); 2];
         assert_eq!(send(&mut core, 1, true, 1000, 0, false), forwarded);

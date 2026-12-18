@@ -1152,7 +1152,7 @@ fn a_quiet_screen_keeps_its_upload_rate_when_motion_resumes() {
     ];
     let motion = |pair: &Pair, initial| {
         let estimate = pair.upload.last().copied().unwrap_or(initial);
-        let bitrate = (estimate * 72 / 100).min(95_000_000);
+        let bitrate = nuschl_stream_quality::video_payload_rate(estimate, false).min(95_000_000);
         padded_av1_frame((bitrate * 33 / 8_000) as usize)
     };
     let mut timestamp = 0;

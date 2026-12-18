@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: EUPL-1.2
-//! The parts of the transfer worker that decide what it does, apart from the
-//! magic-wormhole calls that do it: which transit abilities a transfer may
-//! use, which relay hints it passes on, how long a failed code waits, how
-//! often progress leaves, and how far a download may go. `main.rs` keeps the
-//! wiring and the paths that are one event per step.
+//! Transfer policy shared by the worker and its offline tests.
 use std::{
     borrow::Cow,
     time::{Duration, Instant},
@@ -12,16 +8,7 @@ use std::{
 use magic_wormhole::{transfer, transit};
 use nuschl_ipc::WormholeServers;
 
-/// Pickups of one offer that run at once; the next code waits for a free slot.
-pub const MAX_PICKUPS: usize = 4;
-/// Received bytes per `Data` event.
-pub const CHUNK: usize = 256 * 1024;
-/// Words in a code ("7-guitarist-revenge"), as other wormhole clients make them.
-pub const CODE_WORDS: usize = 2;
-
-/// How long the offer waits before its next code, after `failures` failures in
-/// a row: ten seconds for the first, doubling each time, at most about five
-/// minutes. A caller with no failure asks for no wait.
+/// Back off from 10 to 320 seconds on consecutive failures.
 pub fn retry_delay(failures: u32) -> Duration {
     if failures == 0 {
         return Duration::ZERO;
@@ -29,9 +16,7 @@ pub fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(5_u64 << failures.min(6))
 }
 
-/// What a transfer may do on the network. Without `direct` the connection goes
-/// through the configured relay only: no direct sockets, and none of the
-/// relays the other side names (SECURITY.md).
+/// Relay-only transfers use the configured relay.
 pub fn abilities(servers: &WormholeServers) -> transit::Abilities {
     if servers.direct {
         transit::Abilities::ALL
@@ -40,8 +25,7 @@ pub fn abilities(servers: &WormholeServers) -> transit::Abilities {
     }
 }
 
-/// The transit relay of this transfer: the one `servers` names, never one the
-/// other side suggests. A malformed address fails before any connection.
+/// Parse the configured transit relay before opening a connection.
 pub fn relay_hints(servers: &WormholeServers) -> Result<Vec<transit::RelayHint>, String> {
     let url = servers
         .relay
@@ -77,18 +61,20 @@ impl Throttle {
     }
 }
 
-/// The bytes a download may still take: exactly what the other side announced,
-/// so a straggling write cannot run past it.
+/// A download must deliver exactly its announced size within the offer limit.
 #[derive(Debug)]
 pub struct Budget {
     remaining: u64,
 }
 
 impl Budget {
-    pub fn new(announced: u64) -> Self {
-        Self {
-            remaining: announced,
+    pub fn for_offer(announced: u64, maximum: u64) -> Result<Self, &'static str> {
+        if announced > maximum {
+            return Err("The file is larger than its offer said.");
         }
+        Ok(Self {
+            remaining: announced,
+        })
     }
 
     /// Count `bytes` against the announced size.
@@ -108,7 +94,7 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, Throttle, abilities, relay_hints, retry_delay};
+    use super::{Budget, Throttle, abilities, config, relay_hints, retry_delay};
     use nuschl_ipc::WormholeServers;
     use std::time::{Duration, Instant};
 
@@ -123,6 +109,7 @@ mod tests {
     #[test]
     fn a_relay_only_transfer_uses_the_configured_relay_and_no_direct_connection() {
         let relayed = servers(false);
+        assert_eq!(config(&relayed).rendezvous_url, relayed.rendezvous);
         let relay_only = abilities(&relayed);
         assert!(
             !relay_only.can_direct(),
@@ -183,9 +170,12 @@ mod tests {
 
     #[test]
     fn a_download_takes_exactly_what_its_offer_announced() {
-        let mut budget = Budget::new(10);
+        assert!(Budget::for_offer(11, 10).is_err());
+        assert!(Budget::for_offer(0, 0).unwrap().complete());
+        let mut budget = Budget::for_offer(10, 12).unwrap();
         assert!(budget.take(6).is_ok());
         assert!(!budget.complete());
+        assert!(budget.take(5).is_err());
         assert!(budget.take(4).is_ok());
         assert!(budget.complete());
         assert_eq!(
@@ -193,7 +183,10 @@ mod tests {
             "more data than the offer announced"
         );
         assert!(
-            Budget::new(u64::MAX).take(usize::MAX).is_ok(),
+            Budget::for_offer(u64::MAX, u64::MAX)
+                .unwrap()
+                .take(usize::MAX)
+                .is_ok(),
             "a read cannot overflow the announced size"
         );
     }
