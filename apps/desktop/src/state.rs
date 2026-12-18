@@ -362,6 +362,8 @@ pub struct Desktop {
     /// The message a search result opened, highlighted for a moment.
     pub jumped: Option<crate::search::Jumped>,
     pub finder: crate::finder::Finder,
+    /// The foreground auto-connection may open its saved voice channel once.
+    rejoin: Option<Rejoin>,
     pub(crate) pending_browse: Option<(String, u32)>,
     /// A rejected login waiting to reopen the server form for a retry.
     pending_retry: Option<(usize, RejectKind, String)>,
@@ -662,6 +664,7 @@ impl Desktop {
             search: None,
             jumped: None,
             finder: Default::default(),
+            rejoin: None,
             pending_browse: None,
             pending_retry: None,
             cache_dirty: false,
@@ -691,7 +694,17 @@ impl Desktop {
         };
         desktop.apply_appearance(window, cx);
         if !desktop.client.servers.is_empty() {
-            desktop.browse_server(0, window, cx);
+            let initial = if startup.is_none() {
+                desktop
+                    .client
+                    .servers
+                    .iter()
+                    .position(|s| s.bookmark.auto_connect)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            desktop.browse_server(initial, window, cx);
         }
         match startup {
             Some(url) => desktop.open_url(url, window, cx),
@@ -699,6 +712,12 @@ impl Desktop {
                 for index in 0..desktop.client.servers.len() {
                     if desktop.client.servers[index].bookmark.auto_connect {
                         desktop.connect_as(index, None, true);
+                        let server = &desktop.client.servers[index];
+                        if let Some(rejoin) =
+                            Rejoin::for_selection(server, desktop.client.navigation.selection())
+                        {
+                            desktop.rejoin = Some(rejoin);
+                        }
                     }
                 }
             }
@@ -950,6 +969,7 @@ impl Desktop {
             server: server.id.clone(),
             channel: id,
         };
+        self.rejoin = None;
         self.browsed(&conversation);
         self.chat_motion.cancel();
         self.anchor.reset();
@@ -3124,6 +3144,13 @@ impl Desktop {
                 field.update(cx, |input, cx| input.focus(window, cx));
             }
         }
+        if self.pending_browse.is_none()
+            && let Some(rejoin) = &self.rejoin
+            && let Some(index) = self.client.server_index(&rejoin.server)
+            && rejoin.arrived(&self.client.servers[index])
+        {
+            self.pending_browse = Some((rejoin.server.clone(), rejoin.channel));
+        }
         if let Some((server, channel)) = self.pending_browse.take()
             && let Some(index) = self
                 .client
@@ -3257,5 +3284,87 @@ mod dialog_scroll_tests {
         assert!(opened);
         assert_eq!(f32::from(prompt.offset().y), 0.);
         assert_eq!(f32::from(scrolls.open("server-dialog").0.offset().y), -120.);
+    }
+}
+
+struct Rejoin {
+    server: String,
+    generation: u64,
+    channel: u32,
+}
+
+impl Rejoin {
+    fn for_selection(server: &ServerView, selected: Option<&Conversation>) -> Option<Self> {
+        let selected = selected?;
+        if selected.server != server.id
+            || selected.channel != 0
+            || server.status != Status::Connecting
+        {
+            return None;
+        }
+        Some(Self {
+            server: server.id.clone(),
+            generation: server.generation,
+            channel: server.bookmark.last_channel.filter(|id| *id != 0)?,
+        })
+    }
+
+    // Mumble may report us in the root before it processes the rejoin.
+    fn arrived(&self, server: &ServerView) -> bool {
+        server.generation == self.generation
+            && server.status == Status::Connected
+            && server.voice_channel() == Some(self.channel)
+            && server
+                .channels
+                .iter()
+                .any(|channel| channel.id == self.channel)
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::{ChannelView, Conversation, Rejoin, ServerView, Status};
+    use nuschl_session::{config::ServerBookmark, connection::User};
+
+    fn connecting(port: u16) -> ServerView {
+        let mut bookmark = ServerBookmark::new("Hackspace", "localhost", port, "andi").unwrap();
+        bookmark.last_channel = Some(5);
+        let mut server = ServerView::new(bookmark);
+        server.status = Status::Connecting;
+        server.generation = 1;
+        server
+    }
+
+    #[test]
+    fn only_the_foreground_auto_connection_follows_its_saved_channel() {
+        let mut server = connecting(64738);
+        let other = connecting(64739);
+        let mut selected = Conversation {
+            server: server.id.clone(),
+            channel: 0,
+        };
+        let rejoin = Rejoin::for_selection(&server, Some(&selected)).unwrap();
+        assert!(Rejoin::for_selection(&other, Some(&selected)).is_none());
+        selected.channel = 7;
+        assert!(Rejoin::for_selection(&server, Some(&selected)).is_none());
+        server.status = Status::Connected;
+        server.own_session = Some(1);
+        server.users.insert(
+            1,
+            User {
+                session: 1,
+                channel: 0,
+                ..User::default()
+            },
+        );
+        assert!(!rejoin.arrived(&server));
+        server.users.get_mut(&1).unwrap().channel = 5;
+        assert!(!rejoin.arrived(&server));
+        server
+            .channels
+            .push(ChannelView::channel(5, Some(0), "Lounge".into(), 1));
+        assert!(rejoin.arrived(&server));
+        server.generation += 1;
+        assert!(!rejoin.arrived(&server));
     }
 }
