@@ -118,8 +118,7 @@ impl Render for Desktop {
         }
         self.ease_voice_toggles(window, cx);
         crate::acl_editor::follow_jump(self, window, cx);
-        // Which dialog the last frame showed (see dialogs::modal).
-        self.modal_seen.set(self.modal_shown.take());
+        self.begin_dialog_frame();
         let line = self
             .composer
             .read(cx)
