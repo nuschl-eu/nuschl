@@ -46,4 +46,3 @@
     </div>
   {/if}
 </article>
-
