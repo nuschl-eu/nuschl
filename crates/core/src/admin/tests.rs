@@ -625,37 +625,41 @@ fn ban(last: u8, name: &str) -> Ban {
     }
 }
 
-/// A row that a reply still lists keeps its ID, so a control removes the entry
-/// it showed even when the list changed since.
 #[test]
-fn ban_rows_follow_their_entry_across_replies() {
-    let mut draft = BanDraft::new(vec![ban(1, "Ada"), ban(2, "Bob")]);
-    let ada = draft.rows()[0].id;
-    let bob = draft.rows()[1].id;
-    // Another administrator unbanned Ada, banned Cy, and edited Bob's reason.
-    let mut edited = ban(2, "Bob");
-    edited.reason = Some("spam".into());
-    draft.replace(vec![edited, ban(3, "Cy")]);
-    assert_eq!(draft.rows()[0].id, bob);
-    assert_ne!(draft.rows()[1].id, bob);
-    let left = draft.remove(bob).unwrap();
-    assert_eq!(
-        left.iter().map(|ban| ban.name.clone()).collect::<Vec<_>>(),
-        [Some("Cy".into())]
-    );
-    assert_eq!(draft.rows().len(), 1);
-    // A control whose entry a reply dropped sends nothing.
-    assert!(draft.remove(ada).is_none());
+fn one_removal_per_complete_reply() {
+    let mut draft = BanDraft::default();
+    let ada = ban(1, "Ada");
+    assert!(draft.request());
+    assert!(!draft.request());
+    draft.receive(vec![ada.clone(), ada.clone()], true);
+    let rows = draft.rows().unwrap();
+    let (a, b) = (rows[0].id, rows[1].id);
+    assert_ne!(a, b);
+    let update = draft.remove(a).unwrap();
+    assert_eq!(update.len(), 1);
+    assert!(draft.remove(b).is_none());
+    assert!(draft.request());
+    assert!(!draft.request());
+    draft.receive(update, true);
+    assert!(draft.remove(b).is_none());
+    let fresh = draft.rows().unwrap()[0].id;
+    assert!(draft.remove(fresh).unwrap().is_empty());
 }
 
 #[test]
-fn identical_ban_entries_keep_their_own_rows() {
-    let mut draft = BanDraft::new(vec![ban(1, "Ada"), ban(1, "Ada")]);
-    let (first, second) = (draft.rows()[0].id, draft.rows()[1].id);
-    assert_ne!(first, second);
-    draft.replace(vec![ban(1, "Ada")]);
-    assert_eq!(draft.rows()[0].id, first);
-    let left = draft.remove(first).unwrap();
-    assert!(left.is_empty());
-    assert!(draft.remove(second).is_none());
+fn incomplete_and_oversized_ban_lists_are_read_only() {
+    let mut draft = BanDraft::default();
+    for (count, complete) in [
+        (1, false),
+        (MAX_BAN_UPDATE + 1, true),
+        (MAX_BAN_UPDATE, true),
+    ] {
+        assert!(draft.request());
+        draft.receive(vec![ban(1, "Ada"); count], complete);
+        let id = draft.rows().unwrap()[0].id;
+        assert_eq!(
+            draft.remove(id).map(|v| v.len()),
+            (count == MAX_BAN_UPDATE).then_some(count - 1)
+        );
+    }
 }

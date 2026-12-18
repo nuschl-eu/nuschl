@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: EUPL-1.2
-//! UI-independent administrative drafts: ACLs and the ban list.
+//! UI-independent ACL drafts. Remote snapshots are never edited in place.
 //!
-//! An ACL draft keeps the server's snapshot apart and edits local rows only. A
-//! ban draft edits the rows of the latest reply and reads the list back after a
-//! removal. Row IDs are never reused, including after explicit reload. Account
-//! IDs refer to the registered-user database, not to online sessions. Wire
-//! correlation and connection authority belong to adapters.
-use crate::model::{Acl, AclEntry, AclGroup, Ban, BanKey, permission};
-use std::collections::VecDeque;
+//! Row keys belong to one draft lifetime and are never reused, including after
+//! explicit reload. Account IDs refer to the registered-user database, not to
+//! online sessions. Wire correlation and connection authority belong to adapters.
+use crate::model::{Acl, AclEntry, AclGroup, Ban, permission};
 
 /// What Mumble's channel password admits: `#<password>` is granted these and
 /// `@all` denied them, in two local rules that apply in the channel only.
@@ -42,62 +39,74 @@ fn is_password_lock(entry: &AclEntry) -> bool {
 
 pub type RowId = u64;
 
-/// The ban list as the latest reply sent it, with one row ID per entry. A row
-/// that a reply still lists keeps its ID, so a control removes the entry it
-/// showed.
-#[derive(Clone, Debug)]
+/// Maximum number of entries in a whole-list update.
+pub const MAX_BAN_UPDATE: usize = 10_000;
+
+/// Mumble sends whole ban lists. Keep a single query outstanding per connection
+/// and give each reply fresh row IDs, even when two entries look identical.
+#[derive(Clone, Debug, Default)]
 pub struct BanDraft {
-    rows: Vec<Row<Ban>>,
+    next: RowId,
+    pending: bool,
+    rows: Option<Vec<Row<Ban>>>,
+    editable: bool,
 }
 
 impl BanDraft {
-    pub fn new(bans: Vec<Ban>) -> Self {
-        let mut draft = Self { rows: Vec::new() };
-        draft.replace(bans);
-        draft
+    pub fn request(&mut self) -> bool {
+        self.rows = None;
+        self.editable = false;
+        !std::mem::replace(&mut self.pending, true)
     }
 
-    /// A reply replaces the entries; entries it still lists keep their row IDs.
-    pub fn replace(&mut self, bans: Vec<Ban>) {
-        let mut previous: std::collections::BTreeMap<BanKey, VecDeque<RowId>> =
-            std::collections::BTreeMap::new();
-        for row in std::mem::take(&mut self.rows) {
-            previous
-                .entry(row.value.key())
-                .or_default()
-                .push_back(row.id);
+    pub fn cancel(&mut self) {
+        self.pending = false;
+        self.rows = None;
+        self.editable = false;
+    }
+
+    pub fn receive(&mut self, bans: Vec<Ban>, complete: bool) {
+        if !std::mem::take(&mut self.pending) {
+            self.cancel();
+            return;
         }
-        let mut rows = Vec::with_capacity(bans.len());
-        for ban in bans {
-            let id = previous
-                .get_mut(&ban.key())
-                .and_then(VecDeque::pop_front)
-                .unwrap_or_else(allocate);
-            rows.push(Row { id, value: ban });
-        }
-        self.rows = rows;
+        self.editable = complete && bans.len() <= MAX_BAN_UPDATE;
+        self.rows = Some(
+            bans.into_iter()
+                .map(|value| {
+                    self.next = self.next.checked_add(1).expect("ban row ID exhausted");
+                    Row {
+                        id: self.next,
+                        value,
+                    }
+                })
+                .collect(),
+        );
     }
 
-    pub fn rows(&self) -> &[Row<Ban>] {
-        &self.rows
+    pub fn rows(&self) -> Option<&[Row<Ban>]> {
+        self.rows.as_deref()
     }
 
-    /// Drops row `id` and returns the list to send. `None` once the latest
-    /// reply no longer lists it.
+    pub fn editable(&self) -> bool {
+        self.editable
+    }
+
+    /// Consume the entire snapshot so the next edit requires a fresh reply.
     pub fn remove(&mut self, id: RowId) -> Option<Vec<Ban>> {
-        let position = self.rows.iter().position(|row| row.id == id)?;
-        self.rows.remove(position);
-        Some(self.rows.iter().map(|row| row.value.clone()).collect())
+        if !self.editable || !self.rows()?.iter().any(|row| row.id == id) {
+            return None;
+        }
+        self.editable = false;
+        Some(
+            self.rows
+                .take()?
+                .into_iter()
+                .filter(|row| row.id != id)
+                .map(|row| row.value)
+                .collect(),
+        )
     }
-}
-
-/// A row ID no draft has used: an action captured in one draft cannot name a
-/// row of another.
-fn allocate() -> RowId {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    assert_ne!(id, 0, "administrative row ID exhausted");
-    id
 }
 
 /// A locally correlated response. The legacy wire carries no request ID.
@@ -131,6 +140,7 @@ pub struct AclDraft {
     inherit_acls: bool,
     entries: Vec<Row<AclEntry>>,
     groups: Vec<Row<AclGroup>>,
+    next_row: RowId,
 }
 
 impl AclDraft {
@@ -140,6 +150,7 @@ impl AclDraft {
             inherit_acls: acl.inherit_acls,
             entries: Vec::new(),
             groups: Vec::new(),
+            next_row: 1,
         };
         draft.reload(acl);
         draft
@@ -150,14 +161,14 @@ impl AclDraft {
         self.entries.clear();
         self.groups.clear();
         for entry in &acl.entries {
-            let id = allocate();
+            let id = self.allocate();
             self.entries.push(Row {
                 id,
                 value: entry.clone(),
             });
         }
         for group in &acl.groups {
-            let id = allocate();
+            let id = self.allocate();
             self.groups.push(Row {
                 id,
                 value: group.clone(),
@@ -165,6 +176,12 @@ impl AclDraft {
         }
         self.inherit_acls = acl.inherit_acls;
         self.baseline = acl;
+    }
+
+    fn allocate(&mut self) -> RowId {
+        let id = self.next_row;
+        self.next_row = self.next_row.checked_add(1).expect("ACL row ID exhausted");
+        id
     }
 
     pub fn channel(&self) -> u32 {
@@ -226,7 +243,7 @@ impl AclDraft {
         if self.entries.len() >= 4096 {
             return Err("The editor supports at most 4096 rules.");
         }
-        let id = allocate();
+        let id = self.allocate();
         self.entries.push(Row {
             id,
             value: AclEntry {
@@ -304,7 +321,7 @@ impl AclDraft {
         {
             return Err("That group already exists. Select it to edit its local overrides.");
         }
-        let id = allocate();
+        let id = self.allocate();
         self.groups.push(Row {
             id,
             value: AclGroup {
@@ -360,7 +377,7 @@ impl AclDraft {
             ("all".to_owned(), 0, PASSWORD),
             (format!("#{password}"), PASSWORD, 0),
         ] {
-            let id = allocate();
+            let id = self.allocate();
             self.entries.push(Row {
                 id,
                 value: AclEntry {
@@ -411,7 +428,7 @@ impl AclDraft {
         let password: Vec<_> = own.into_iter().filter(password).collect();
         self.entries = inherited;
         for value in rules {
-            let id = allocate();
+            let id = self.allocate();
             self.entries.push(Row { id, value });
         }
         self.entries.extend(password);

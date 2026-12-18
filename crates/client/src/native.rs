@@ -3956,7 +3956,7 @@ fn server_event(event: SessionEvent) -> Result<ServerEvent, Option<Unmodelled>> 
         },
         SessionEvent::ContextActions(actions) => ServerEvent::ContextActions(actions),
         SessionEvent::RegisteredUsers(users) => ServerEvent::RegisteredUsers(users),
-        SessionEvent::Bans(bans) => ServerEvent::Bans(bans),
+        SessionEvent::Bans { bans, complete } => ServerEvent::Bans { bans, complete },
         SessionEvent::Acl(acl) => ServerEvent::Acl(acl),
         SessionEvent::AclReply(reply) => ServerEvent::AclReply(reply),
         SessionEvent::AccountReply(reply) => ServerEvent::AccountReply(reply),

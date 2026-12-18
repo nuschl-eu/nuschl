@@ -160,11 +160,12 @@ from this wire representation. Account IDs identify registered users,
 including offline users, and must never be populated from presence/session IDs.
 Unedited model fields and unknown permission bits survive edits.
 
-A ban row keeps its ID while a reply still lists its entry, so **Remove** sends
-the latest list without the row it showed; a control for a row the latest reply
-dropped sends nothing. `nuschl_core::admin::BanDraft` holds those rows. nuschld
-stores a ban update without answering it, so the panel reads the list back after
-sending one; an entry the server keeps comes back as a row again.
+The ban panel shares one outstanding query per connection across reopens.
+Each reply assigns fresh row IDs. **Remove** consumes that snapshot, sends the
+remaining entries and requests the list again. Controls become available when
+the server returns a complete list with at most 10,000 entries. Mumble sends
+whole lists, so simultaneous changes by other administrators can still race.
+Reconnect to clear an unanswered query.
 
 `AclEditorState::new(channel)` manages load, explicit reload, pre-save conflict
 checks, and post-save verification. A frontend supplies distinct request tickets

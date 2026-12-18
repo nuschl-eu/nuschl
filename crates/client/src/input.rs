@@ -297,7 +297,10 @@ pub enum ServerEvent {
     },
     ContextActions(Vec<ContextAction>),
     RegisteredUsers(Vec<RegisteredUser>),
-    Bans(Vec<Ban>),
+    Bans {
+        bans: Vec<Ban>,
+        complete: bool,
+    },
     Acl(Acl),
     AclReply(nuschl_core::admin::AclReply),
     AccountReply(nuschl_core::admin::AccountReply),

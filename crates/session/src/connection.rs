@@ -79,6 +79,19 @@ const MAX_BLOB_REQUEST: usize = 64;
 /// Delayed UI actions are small; bulk targets need explicit fresh actions.
 pub const MAX_ACTION_TARGETS: usize = 128;
 
+/// The reserved plugin-data IDs of the client's own UI protocols: the call card
+/// and the integration kit, in each direction. Every other reserved ID stays
+/// outside the generic plugin-data API.
+fn ui_data(id: &str) -> bool {
+    [
+        nuschl_core::call::CARD_DATA_ID,
+        nuschl_core::integration::KIT_DATA_ID,
+        nuschl_core::integration::KIT_ACTION_DATA_ID,
+        nuschl_core::integration::KIT_LINK_DATA_ID,
+    ]
+    .contains(&id)
+}
+
 // Known protocol types are not necessarily implemented by this client. In
 // particular knock/1 needs a native consumer before we negotiate typed notices;
 // stock-compatible admission notices remain available without that capability.
@@ -301,7 +314,10 @@ pub enum SessionEvent {
     },
     ContextActions(Vec<ContextAction>),
     RegisteredUsers(Vec<RegisteredUser>),
-    Bans(Vec<Ban>),
+    Bans {
+        bans: Vec<Ban>,
+        complete: bool,
+    },
     Acl(Acl),
     AclReply(AclReply),
     AccountReply(AccountReply),
@@ -2254,7 +2270,7 @@ impl State {
         if self.encrypted_server() {
             return Err(Refusal::EndToEnd);
         }
-        if payload.is_reserved() && payload.data_id() != nuschl_core::call::CARD_DATA_ID {
+        if payload.is_reserved() && !ui_data(payload.data_id()) {
             return Err(Refusal::Reserved);
         }
         // Servers before Mumble 1.4 do not relay it (API_v_1_x_x.cpp).
@@ -2304,9 +2320,9 @@ impl State {
     /// for it, we are logged in and the server is not end to end; then
     /// budgeted, bounded before it is decoded, and surfaced with its sender's
     /// identity as known right now, without waiting for the event channel.
-    /// Nothing here interprets the bytes. Of the reserved namespace only call
-    /// cards are surfaced, for the client's own call feature. Nothing in it can
-    /// end the connection.
+    /// Nothing here interprets the bytes. Of the reserved namespace, call
+    /// cards and integration surfaces reach the client; the client's own
+    /// features read them. Nothing in it can end the connection.
     fn plugin_data(&mut self, frame: &ControlFrame, events: &mpsc::Sender<SessionEvent>) {
         if !self.accept_plugin_data || self.own_session.is_none() || self.encrypted_server() {
             return;
@@ -2324,9 +2340,8 @@ impl State {
         let Ok(message) = plugin::PluginData::decode(&frame.payload, MAX_RECEIVED_RECEIVERS) else {
             return dropped();
         };
-        if message.payload.is_reserved()
-            && message.payload.data_id() != nuschl_core::call::CARD_DATA_ID
-        {
+        // The client reads the reserved IDs of the UI protocols it ships.
+        if message.payload.is_reserved() && !ui_data(message.payload.data_id()) {
             return;
         }
         // Stock clients ignore data without a sender they know; one sent to
@@ -3422,25 +3437,33 @@ impl State {
                     ..Default::default()
                 },
             ),
-            Command::UpdateBans(bans) => self.queue(
-                kind::BAN_LIST,
-                &proto::BanList {
-                    bans: bans
-                        .into_iter()
-                        .take(10_000)
-                        .map(|ban| proto::ban_list::BanEntry {
-                            address: ban.address,
-                            mask: ban.mask,
-                            name: ban.name,
-                            hash: ban.hash,
-                            reason: ban.reason,
-                            start: ban.start,
-                            duration: ban.duration,
-                        })
-                        .collect(),
-                    query: Some(false),
-                },
-            ),
+            Command::UpdateBans(bans) => {
+                if bans.len() > nuschl_core::admin::MAX_BAN_UPDATE {
+                    return emit(
+                        events,
+                        SessionEvent::Notice("Ban list exceeds the update limit.".into()),
+                    )
+                    .await;
+                }
+                self.queue(
+                    kind::BAN_LIST,
+                    &proto::BanList {
+                        bans: bans
+                            .into_iter()
+                            .map(|ban| proto::ban_list::BanEntry {
+                                address: ban.address,
+                                mask: ban.mask,
+                                name: ban.name,
+                                hash: ban.hash,
+                                reason: ban.reason,
+                                start: ban.start,
+                                duration: ban.duration,
+                            })
+                            .collect(),
+                        query: Some(false),
+                    },
+                )
+            }
             Command::QueryAcl(channel) => self.query_acl(channel, None, events).await?,
             Command::QueryAclDraft { channel, request } => {
                 self.query_acl(channel, Some(request), events).await?
@@ -4669,25 +4692,26 @@ impl State {
             }
             kind::BAN_LIST => {
                 let list: proto::BanList = decode(&frame)?;
-                emit(
-                    events,
-                    SessionEvent::Bans(
-                        list.bans
-                            .into_iter()
-                            .take(100_000)
-                            .map(|ban| Ban {
-                                address: ban.address,
-                                mask: ban.mask,
-                                name: ban.name.map(|text| bounded(text, 512)),
-                                hash: ban.hash.map(|text| bounded(text, 128)),
-                                reason: ban.reason.map(|text| bounded(text, 1024)),
-                                start: ban.start.map(|text| bounded(text, 64)),
-                                duration: ban.duration,
-                            })
-                            .collect(),
-                    ),
-                )
-                .await?;
+                let mut complete = list.bans.len() <= 100_000;
+                let mut field = |text: String, limit| {
+                    complete &= text.len() <= limit;
+                    bounded(text, limit)
+                };
+                let bans = list
+                    .bans
+                    .into_iter()
+                    .take(100_000)
+                    .map(|ban| Ban {
+                        address: ban.address,
+                        mask: ban.mask,
+                        name: ban.name.map(|text| field(text, 512)),
+                        hash: ban.hash.map(|text| field(text, 128)),
+                        reason: ban.reason.map(|text| field(text, 1024)),
+                        start: ban.start.map(|text| field(text, 64)),
+                        duration: ban.duration,
+                    })
+                    .collect();
+                emit(events, SessionEvent::Bans { bans, complete }).await?;
             }
             kind::ACL => {
                 let acl: proto::Acl = decode(&frame)?;
@@ -7118,6 +7142,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ban_updates_require_the_entire_list() {
+        let mut state = State {
+            own_session: Some(7),
+            ..State::default()
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        state
+            .handle(
+                frame(
+                    kind::BAN_LIST,
+                    proto::BanList {
+                        bans: vec![proto::ban_list::BanEntry {
+                            reason: Some("é".repeat(513)),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                &tx,
+            )
+            .await
+            .unwrap();
+        let Some(SessionEvent::Bans { bans, complete }) = rx.recv().await else {
+            panic!()
+        };
+        assert!(!complete);
+        assert_eq!(bans[0].reason.as_ref().unwrap().len(), 1024);
+        let oversized = vec![bans[0].clone(); nuschl_core::admin::MAX_BAN_UPDATE + 1];
+        state
+            .command(Command::UpdateBans(oversized), &tx)
+            .await
+            .unwrap();
+        assert!(state.outbound.is_empty());
+        assert!(matches!(rx.recv().await, Some(SessionEvent::Notice(_))));
+    }
+
+    #[tokio::test]
     async fn commands_produce_wire_messages() {
         let mut state = State {
             own_session: Some(7),
@@ -8730,23 +8791,28 @@ mod plugin_data_tests {
     }
 
     #[tokio::test]
-    async fn call_cards_are_the_reserved_data_sent_and_surfaced() {
+    async fn ui_protocols_are_the_reserved_data_sent_and_surfaced() {
         let (tx, mut rx) = mpsc::channel(64);
         let mut state = connected();
-        let card = nuschl_core::call::CARD_DATA_ID;
-        state
-            .command(send(1, vec![(2, 22)], card), &tx)
-            .await
-            .unwrap();
-        assert_eq!(admissions(&drain(&mut rx)), [(1, Ok(()))]);
-        assert_eq!(state.outbound.len(), 1);
-        state
-            .handle(incoming(Some(2), Some(card), Some(b"x".as_slice())), &tx)
-            .await
-            .unwrap();
-        let received = received(drain(&mut rx));
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].payload, payload(card, b"x"));
+        for (request, data_id) in [
+            (1, nuschl_core::call::CARD_DATA_ID),
+            (2, nuschl_core::integration::KIT_DATA_ID),
+            (3, nuschl_core::integration::KIT_ACTION_DATA_ID),
+            (4, nuschl_core::integration::KIT_LINK_DATA_ID),
+        ] {
+            state
+                .command(send(request, vec![(2, 22)], data_id), &tx)
+                .await
+                .unwrap();
+            assert_eq!(admissions(&drain(&mut rx)), [(request, Ok(()))]);
+            state
+                .handle(incoming(Some(2), Some(data_id), Some(b"x".as_slice())), &tx)
+                .await
+                .unwrap();
+            let received = received(drain(&mut rx));
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].payload, payload(data_id, b"x"));
+        }
     }
 
     #[tokio::test]

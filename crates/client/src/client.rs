@@ -202,6 +202,8 @@ pub enum Update {
     OwnMessage,
     /// Something arrived out of sight that deserves a notification.
     Notify(Notification),
+    /// Open this page: a link a bot sent in answer to a card's web control.
+    Link(String),
     /// The Nuschl extension was negotiated (the server's policy, e.g. its
     /// minimum version, is in the server's state).
     Negotiated { server: String },
@@ -278,10 +280,13 @@ pub enum SendError {
 }
 
 mod call;
+mod integration;
 mod plugin;
 mod share;
 pub(crate) use call::EndedCall;
 pub use call::{Call, MAX_CALLS, OwnCall};
+pub(crate) use integration::Kit;
+pub use integration::{MAX_SURFACES, ReceivedSurface};
 pub use plugin::{
     MAX_PLUGIN_QUEUE, MAX_PLUGIN_QUEUE_BYTES, MAX_PLUGIN_RECEIVERS, PluginDataEvent,
     ReceivedPluginData,
@@ -651,6 +656,7 @@ impl Client {
                 server.certificate = None;
                 server.dismiss_notice();
                 server.calls.clear();
+                server.clear_surfaces();
                 // It joins the channel you were last in there.
                 let id = server.id.clone();
                 self.forget_plugin_data(&id);
@@ -752,6 +758,7 @@ impl Client {
         }
         server.users.clear();
         server.calls.clear();
+        server.clear_surfaces();
         server.talking.clear();
         server.transport = None;
         server.audio_status = "Audio disconnected".into();
@@ -2313,6 +2320,7 @@ impl Client {
                     }
                     server.users.clear();
                     server.calls.clear();
+                    server.clear_surfaces();
                     server.talking.clear();
                     server.transport = None;
                     server.permissions.clear();
@@ -3157,10 +3165,7 @@ impl Client {
             }
             ServerEvent::ContextActions(actions) => server.context_actions = actions,
             ServerEvent::RegisteredUsers(users) => server.registered_users = Some(users),
-            ServerEvent::Bans(bans) => match &mut server.bans {
-                Some(draft) => draft.replace(bans),
-                None => server.bans = Some(nuschl_core::admin::BanDraft::new(bans)),
-            },
+            ServerEvent::Bans { bans, complete } => server.bans.receive(bans, complete),
             ServerEvent::AccountReply(reply) => server.account_reply = Some(reply),
             ServerEvent::AclReply(reply) => {
                 if let Ok(acl) = &reply.result {
@@ -3286,7 +3291,11 @@ impl Client {
                         .get(&user.session)
                         .is_none_or(|own| own.instance == 0);
                 let arrived = user.clone();
-                server.users.insert(user.session, user);
+                if let Some(old) = server.users.insert(user.session, user)
+                    && old.instance != arrived.instance
+                {
+                    server.forget_surfaces(old.session);
+                }
                 if own_arrived {
                     fetch_pending_avatars(self.platform.as_ref(), server);
                 }
@@ -3322,6 +3331,7 @@ impl Client {
                     self.platform.play_sound(&server.id, sound);
                 }
                 server.users.remove(&session);
+                server.forget_surfaces(session);
                 server.talking.remove(&session);
                 server.legacy_voice.remove(&session);
             }
@@ -3908,6 +3918,41 @@ mod tests {
             Some(24_000)
         );
         assert_eq!(client.servers[0].opus_available, Some(true));
+    }
+
+    #[test]
+    fn ban_controls_expire_on_refresh_and_reconnect() {
+        let (mut client, _, id) = connected();
+        let ban = |last: u8, name: &str| Ban {
+            address: vec![192, 0, 2, last],
+            mask: 120,
+            name: Some(name.into()),
+            hash: None,
+            reason: None,
+            start: None,
+            duration: None,
+        };
+        let bans = |bans: Vec<Ban>| Input::Server {
+            server: id.clone(),
+            generation: 1,
+            event: ServerEvent::Bans {
+                bans,
+                complete: true,
+            },
+        };
+        assert!(client.servers[0].bans.request());
+        client.handle(bans(vec![ban(1, "Ada"), ban(2, "Bob")]));
+        let bob = client.servers[0].bans.rows().unwrap()[1].id;
+        assert!(client.servers[0].bans.request());
+        client.handle(bans(vec![ban(2, "Bob"), ban(3, "Cy")]));
+        let draft = &mut client.servers[0].bans;
+        assert!(draft.remove(bob).is_none());
+        let cy = draft.rows().unwrap()[1].id;
+        assert_eq!(draft.remove(cy).unwrap()[0].name.as_deref(), Some("Bob"));
+        assert!(draft.request());
+        client.servers[0].clear_acl_cache();
+        client.handle(bans(vec![ban(2, "Bob")]));
+        assert!(client.servers[0].bans.rows().is_none());
     }
 
     #[test]
@@ -7018,39 +7063,6 @@ mod tests {
             client.servers[0].channels[position].instance
         );
     }
-    /// A second reply goes into the open draft, which keeps the rows of the
-    /// entries it still lists.
-    #[test]
-    fn a_ban_reply_reaches_the_open_draft() {
-        let (mut client, _, id) = connected();
-        let ban = |last: u8, name: &str| Ban {
-            address: vec![192, 0, 2, last],
-            mask: 120,
-            name: Some(name.into()),
-            hash: None,
-            reason: None,
-            start: None,
-            duration: None,
-        };
-        let bans = |bans: Vec<Ban>| Input::Server {
-            server: id.clone(),
-            generation: 1,
-            event: ServerEvent::Bans(bans),
-        };
-        client.handle(bans(vec![ban(1, "Ada"), ban(2, "Bob")]));
-        let draft = client.servers[0].bans.as_ref().unwrap();
-        let bob = draft.rows()[1].id;
-        client.handle(bans(vec![ban(2, "Bob"), ban(3, "Cy")]));
-        let draft = client.servers[0].bans.as_mut().unwrap();
-        assert_eq!(draft.rows().len(), 2);
-        assert_eq!(draft.rows()[0].id, bob);
-        assert_eq!(
-            draft.remove(bob).unwrap().len(),
-            1,
-            "the list to send drops the row and keeps the other entry"
-        );
-    }
-
     #[test]
     fn explicit_disconnect_during_recovery_can_still_open_local_offline_history() {
         let (mut client, recorder, id) = recovery_client();

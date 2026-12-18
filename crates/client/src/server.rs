@@ -178,6 +178,9 @@ pub struct ServerState {
     pub users: BTreeMap<u32, User>,
     /// Calls others announced with a card (`Client::calls_in`).
     pub calls: Vec<crate::client::Call>,
+    /// Integration surfaces their senders announced (`Client::surfaces`).
+    pub surfaces: Vec<crate::client::ReceivedSurface>,
+    pub(crate) kit: crate::client::Kit,
     pub(crate) ended_calls: VecDeque<crate::client::EndedCall>,
     /// Channels this connection has seen (cached ones not among them go).
     pub seen_channels: BTreeSet<u32>,
@@ -224,8 +227,7 @@ pub struct ServerState {
     /// Users heard speaking with CELT/Speex, which Nuschl cannot play.
     pub legacy_voice: BTreeSet<u32>,
     pub registered_users: Option<Vec<RegisteredUser>>,
-    /// The ban list being edited; a reply keeps the rows it still lists.
-    pub bans: Option<nuschl_core::admin::BanDraft>,
+    pub bans: nuschl_core::admin::BanDraft,
     pub acl: Option<Acl>,
     /// Only correlated responses can initialize/validate an administrative draft.
     pub acl_reply: Option<nuschl_core::admin::AclReply>,
@@ -319,6 +321,8 @@ impl ServerState {
             own_session: None,
             users: BTreeMap::new(),
             calls: Vec::new(),
+            surfaces: Vec::new(),
+            kit: Default::default(),
             ended_calls: VecDeque::new(),
             seen_channels: BTreeSet::new(),
             muted: true,
@@ -348,7 +352,7 @@ impl ServerState {
             stats: BTreeMap::new(),
             legacy_voice: BTreeSet::new(),
             registered_users: None,
-            bans: None,
+            bans: Default::default(),
             acl: None,
             acl_reply: None,
             account_reply: None,
@@ -368,6 +372,8 @@ impl ServerState {
     }
 
     pub(crate) fn clear_acl_cache(&mut self) {
+        self.bans.cancel();
+        self.registered_users = None;
         self.permission_queries.clear();
         self.acl = None;
         self.acl_reply = None;
