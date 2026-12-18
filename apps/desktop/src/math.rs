@@ -247,7 +247,10 @@ fn request(key: Key, size: f32, cx: &mut App) -> bool {
     let sent = cx.update_global::<Cache, _>(|cache, _| {
         let jobs = cache.jobs.get_or_insert_with(|| {
             let (jobs, queue) = mpsc::channel(QUEUE);
-            cache.runtime.spawn(serve(queue));
+            cache.runtime.spawn(async move {
+                let executable = nuschl_sandbox::sibling("nuschl-math-worker").ok();
+                serve(queue, executable).await;
+            });
             jobs
         });
         jobs.try_send(job).is_ok()
@@ -299,55 +302,48 @@ fn evict(cache: &mut Cache) {
     }
 }
 
-/// The math worker next to this executable, when it is there. A name alone
-/// would be looked up on `PATH`, so a helper that is not there means no math
-/// worker rather than another program of that name.
-fn executable() -> Option<PathBuf> {
-    let path = nuschl_sandbox::sibling("nuschl-math-worker").ok()?;
-    (path.is_absolute() && path.is_file()).then_some(path)
-}
-
 /// The math worker's loop on the tokio runtime: one formula at a time,
 /// stopping the worker when idle.
-async fn serve(mut jobs: mpsc::Receiver<Job>) {
-    let mut worker = executable().map(MathWorker::new);
+async fn serve(mut jobs: mpsc::Receiver<Job>, executable: Option<PathBuf>) {
+    let Some(executable) = executable.filter(|path| path.is_absolute() && path.is_file()) else {
+        while let Some(job) = jobs.recv().await {
+            let _ = job.reply.send(Err("nuschl-math-worker is missing".into()));
+        }
+        return;
+    };
+    let mut worker = MathWorker::new(executable);
     loop {
-        let job = match &mut worker {
-            Some(worker) if worker.running() => match tokio::time::timeout(IDLE, jobs.recv()).await
-            {
+        let job = if worker.running() {
+            match tokio::time::timeout(IDLE, jobs.recv()).await {
                 Ok(Some(job)) => job,
                 Ok(None) => break,
                 Err(_) => {
                     worker.stop().await;
                     continue;
                 }
-            },
-            _ => match jobs.recv().await {
+            }
+        } else {
+            match jobs.recv().await {
                 Some(job) => job,
                 None => break,
-            },
+            }
         };
-        let result = match &mut worker {
-            Some(worker) => worker
-                .render(&job.request)
-                .await
-                .map_err(|error| match error {
-                    nuschl_ipc::host::Error::Rejected(reason) => reason,
-                    nuschl_ipc::host::Error::Timeout => "it took too long".into(),
-                    nuschl_ipc::host::Error::Sandbox(
-                        nuschl_sandbox::Error::MissingSandboxHelper(helper),
-                    ) => {
-                        format!("{helper} is missing")
-                    }
-                    _ => "the math worker failed".into(),
-                }),
-            None => Err("nuschl-math-worker is missing".into()),
-        };
+        let result = worker
+            .render(&job.request)
+            .await
+            .map_err(|error| match error {
+                nuschl_ipc::host::Error::Rejected(reason) => reason,
+                nuschl_ipc::host::Error::Timeout => "it took too long".into(),
+                nuschl_ipc::host::Error::Sandbox(nuschl_sandbox::Error::MissingSandboxHelper(
+                    helper,
+                )) => {
+                    format!("{helper} is missing")
+                }
+                _ => "the math worker failed".into(),
+            });
         let _ = job.reply.send(result);
     }
-    if let Some(worker) = &mut worker {
-        worker.stop().await;
-    }
+    worker.stop().await;
 }
 
 /// A display formula as an element: the formula, centred on its own line,
@@ -622,7 +618,7 @@ fn spaces(width: Pixels, nbsp: Pixels, narrow: Option<Pixels>) -> (String, Pixel
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, executable, serve, spaces};
+    use super::{Job, serve, spaces};
     use gpui_kit::px;
     use nuschl_ipc::math::MathRequest;
     use tokio::sync::{mpsc, oneshot};
@@ -638,16 +634,12 @@ mod tests {
         assert_eq!(spaces(px(0.), px(4.), None).0.chars().count(), 1);
     }
 
-    /// A formula answers with the helper that is missing when the worker is not
-    /// next to this executable: nothing is started and no name is looked up.
     #[tokio::test]
     async fn a_missing_math_worker_is_named() {
-        assert!(
-            executable().is_none(),
-            "the test binary has no math worker beside it"
-        );
+        let directory = nuschl_testkit::temp_dir();
+        let missing = directory.path().join("nuschl-math-worker");
         let (jobs, queue) = mpsc::channel(4);
-        let served = tokio::spawn(serve(queue));
+        let served = tokio::spawn(serve(queue, Some(missing)));
         for tex in ["x", "y"] {
             let (reply, answer) = oneshot::channel();
             jobs.send(Job {
