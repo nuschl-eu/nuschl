@@ -71,7 +71,6 @@ pub struct Controller {
     echo_run: u32,
     playback_frames: usize,
     playback_clean: u32,
-    last: Health,
 }
 
 impl Default for Controller {
@@ -89,10 +88,6 @@ impl Default for Controller {
             echo_run: 0,
             playback_frames: PLAYBACK_MIN_FRAMES,
             playback_clean: 0,
-            last: Health {
-                playback_ms: PLAYBACK_MIN_FRAMES as u32 * 10,
-                ..Health::default()
-            },
         }
     }
 }
@@ -142,16 +137,10 @@ impl Controller {
         self.playback_frames * FRAME
     }
 
-    #[cfg(test)]
-    pub fn health(&self) -> Health {
-        self.last
-    }
-
     /// Close an observation window. `residual_echo` is the canceller's
     /// residual-echo likelihood when Nuschl's canceller runs; `underruns` is
     /// the number of device callbacks that ran dry since the last window.
-    /// Returns the new health when anything a user might care about changed.
-    pub fn window(&mut self, residual_echo: Option<f32>, underruns: u32) -> Option<Health> {
+    pub fn window(&mut self, residual_echo: Option<f32>, underruns: u32) -> Health {
         // Clipping: only with real capture frames in this window.
         if self.frames > 0 {
             let clipping_now = self.clipped_frames >= CLIPPED_FRAMES_PER_WINDOW;
@@ -231,11 +220,7 @@ impl Controller {
         self.far_frames = 0;
         self.double_talk_frames = 0;
         self.far_seen = false;
-        let changed = health.clipping != self.last.clipping
-            || health.echo_guard != self.last.echo_guard
-            || health.playback_ms != self.last.playback_ms;
-        self.last = health;
-        changed.then_some(health)
+        health
     }
 }
 
@@ -268,21 +253,17 @@ mod tests {
         let mut controller = Controller::default();
         let loud = tone(1.4).map(|sample| sample.clamp(-1., 1.));
         run_window(&mut controller, &loud, None, 0.9);
-        assert_eq!(
-            controller.window(None, 0),
-            None,
-            "one loud window is not enough"
-        );
+        assert!(!controller.window(None, 0).clipping);
         run_window(&mut controller, &loud, None, 0.9);
-        assert!(controller.window(None, 0).expect("changed").clipping);
+        assert!(controller.window(None, 0).clipping);
         let normal = tone(0.3);
         for _ in 0..4 {
             run_window(&mut controller, &normal, None, 0.9);
             controller.window(None, 0);
-            assert!(controller.health().clipping, "cleared too early");
+            assert!(controller.clipping, "cleared too early");
         }
         run_window(&mut controller, &normal, None, 0.9);
-        assert!(!controller.window(None, 0).expect("changed").clipping);
+        assert!(!controller.window(None, 0).clipping);
     }
 
     #[test]
@@ -292,7 +273,7 @@ mod tests {
         for index in 0..10 {
             let raw = if index % 2 == 0 { loud } else { tone(0.3) };
             run_window(&mut controller, &raw, None, 0.9);
-            assert_eq!(controller.window(None, 0), None);
+            assert!(!controller.window(None, 0).clipping);
         }
     }
 
@@ -305,29 +286,29 @@ mod tests {
             run_window(&mut controller, &quiet, None, 0.1);
             controller.window(Some(0.9), 0);
         }
-        assert!(!controller.health().echo_guard);
+        assert!(!controller.echo_guard);
         let far = tone(0.3);
         run_window(&mut controller, &quiet, Some(&far), 0.1);
         controller.window(Some(0.9), 0);
-        assert!(!controller.health().echo_guard);
+        assert!(!controller.echo_guard);
         run_window(&mut controller, &quiet, Some(&far), 0.1);
-        assert!(controller.window(Some(0.9), 0).expect("changed").echo_guard);
+        assert!(controller.window(Some(0.9), 0).echo_guard);
         assert!(controller.guard_gate(), "far end active: gate guarded");
         // Values between the thresholds keep the current state.
         for _ in 0..6 {
             run_window(&mut controller, &quiet, Some(&far), 0.1);
             controller.window(Some(0.35), 0);
         }
-        assert!(controller.health().echo_guard);
+        assert!(controller.echo_guard);
         for _ in 0..4 {
             run_window(&mut controller, &quiet, Some(&far), 0.1);
             controller.window(Some(0.05), 0);
         }
-        assert!(!controller.health().echo_guard);
+        assert!(!controller.echo_guard);
         // Without Nuschl's canceller there is nothing to measure.
         controller.echo_guard = true;
         controller.window(None, 0);
-        assert!(!controller.health().echo_guard);
+        assert!(!controller.echo_guard);
     }
 
     #[test]
@@ -351,36 +332,39 @@ mod tests {
             controller.observe_render(&far);
             controller.observe_capture(&near, if index % 4 == 0 { 0.95 } else { 0.1 });
         }
-        controller.window(Some(0.), 0);
-        assert!((controller.health().double_talk - 0.25).abs() < 0.01);
+        let health = controller.window(Some(0.), 0);
+        assert!((health.double_talk - 0.25).abs() < 0.01);
     }
 
     #[test]
     fn playback_buffer_rises_on_underruns_and_relaxes_slowly() {
         let mut controller = Controller::default();
         assert_eq!(controller.playback_samples(), PLAYBACK_MIN_FRAMES * FRAME);
-        assert_eq!(
-            controller.window(None, 1),
-            None,
-            "a single underrun is tolerated"
-        );
-        let raised = controller.window(None, 3).expect("changed");
+        let single = controller.window(None, 1);
+        assert_eq!(single.underruns, 1);
+        assert_eq!(single.playback_ms, PLAYBACK_MIN_FRAMES as u32 * 10);
+        assert_eq!(controller.window(None, 0).underruns, 0);
+        let raised = controller.window(None, 3);
         assert_eq!(raised.playback_ms, 60);
         for _ in 0..10 {
             controller.window(None, 5);
         }
         assert_eq!(
-            controller.health().playback_ms,
+            controller.playback_frames as u32 * 10,
             PLAYBACK_MAX_FRAMES as u32 * 10
         );
         for _ in 0..PLAYBACK_RELAX_WINDOWS - 1 {
             controller.window(None, 0);
         }
-        assert_eq!(controller.health().playback_ms, 120, "relaxed too early");
+        assert_eq!(
+            controller.playback_frames as u32 * 10,
+            120,
+            "relaxed too early"
+        );
         controller.window(None, 0);
-        assert_eq!(controller.health().playback_ms, 100);
+        assert_eq!(controller.playback_frames as u32 * 10, 100);
         // A lone underrun neither raises nor resets the relaxation clock to zero growth.
         controller.window(None, 1);
-        assert_eq!(controller.health().playback_ms, 100);
+        assert_eq!(controller.playback_frames as u32 * 10, 100);
     }
 }

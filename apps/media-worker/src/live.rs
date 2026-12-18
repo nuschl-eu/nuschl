@@ -630,18 +630,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .filter(|chain| chain.echo_cancellation())
                 .and_then(|chain| chain.echo_metrics().residual_likelihood);
-            if let Some(health) = controller.window(residual, underruns) {
-                emit(
-                    &mut output,
-                    LiveMediaEvent::Health {
-                        clipping: health.clipping,
-                        echo_guard: health.echo_guard,
-                        double_talk: health.double_talk,
-                        underruns: health.underruns,
-                        playback_ms: health.playback_ms,
-                    },
-                )?;
-            }
+            let health = controller.window(residual, underruns);
+            emit(
+                &mut output,
+                LiveMediaEvent::Health {
+                    playout: mixer.playout(),
+                    clipping: health.clipping,
+                    echo_guard: health.echo_guard,
+                    double_talk: health.double_talk,
+                    underruns: health.underruns,
+                    playback_ms: health.playback_ms,
+                },
+            )?;
         }
         // Capture: process every complete 10 ms frame, each after the
         // reference frames that sounded up to it (see reference.rs).

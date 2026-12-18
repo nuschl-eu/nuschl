@@ -195,6 +195,13 @@ silencing the microphone does not count as better cancellation. Apply hysteresis
 allow AEC to converge. Do not claim ERLE when the required unprocessed reference is
 unavailable. Monitoring is local and does not save microphone audio by default.
 
+The connection reports cumulative UDP counters, including ping replies.
+The media worker reports two-second windows of device-wide playout across
+all streams. It counts jitter-buffer drops, frames produced during gaps,
+FEC attempts, dry talkspurts, decoder failures and output-device dropouts.
+The Opus decoder can synthesize audio during an FEC attempt. The fullest
+jitter buffer supplies the current delay and target.
+
 Device changes and audio-server restarts invalidate device handles, link IDs, reference
 timing, and DSP state. Increment the route generation; stop old callbacks; discard old
 queued PCM; re-enumerate; recreate Nuschl-owned resources; re-evaluate effects; resume.

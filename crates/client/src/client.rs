@@ -766,6 +766,8 @@ impl Client {
         server.clear_surfaces();
         server.talking.clear();
         server.transport = None;
+        // The next call's playout counters start from its own first window.
+        server.audio.health = Default::default();
         server.audio_status = "Audio disconnected".into();
         if self
             .navigation
@@ -2329,6 +2331,7 @@ impl Client {
                     server.clear_surfaces();
                     server.talking.clear();
                     server.transport = None;
+                    server.audio.health = Default::default();
                     server.permissions.clear();
                     server.reconnecting = Some(format!(
                         "Connection lost: {reason}. Reconnecting in {delay_secs} s (attempt {attempt})…"
@@ -4140,6 +4143,35 @@ mod tests {
         client.settle();
         client.take_updates();
         (client, recorder, id)
+    }
+
+    #[test]
+    fn playout_counters_bind_to_the_connection_that_reported_them() {
+        let (mut client, _, id) = connected();
+        let playout = nuschl_core::audio::AudioPlayout {
+            received: 12,
+            gap_frames: 2,
+            buffered_ms: 60,
+            target_ms: 60,
+            speakers: 1,
+            ..Default::default()
+        };
+        client.handle(Input::AudioHealth {
+            server: id.clone(),
+            generation: 1,
+            health: crate::server::AudioHealth {
+                playout,
+                ..Default::default()
+            },
+        });
+        assert_eq!(client.servers[0].audio.health.playout, playout);
+        // A retired generation cannot report for its successor.
+        client.handle(Input::AudioHealth {
+            server: id,
+            generation: 0,
+            health: Default::default(),
+        });
+        assert_eq!(client.servers[0].audio.health.playout, playout);
     }
 
     fn prepare_link(client: &mut Client, recorder: &Recorder) -> crate::preview::FetchTicket {

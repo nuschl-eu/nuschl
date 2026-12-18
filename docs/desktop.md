@@ -68,6 +68,12 @@ automatic gain control, all in Rust:
 - An adaptive controller watches for playback stutters, residual echo and a clipping
   microphone. It adjusts only Nuschl's own buffer and voice gate, and tells you what
   it cannot fix.
+- **Settings → Diagnostics** shows cumulative transport counters for the
+  selected server and two seconds of audio playback across all servers.
+  The UDP counts include ping replies. The playback section shows jitter
+  buffer delay, dropped packets, gaps, decoder errors and output dropouts.
+  An FEC attempt asks the decoder to reconstruct missing audio from the next
+  packet. The decoder can also fill the gap with synthesized audio.
 - If the audio service fails, only the media worker restarts; the connection and
   mute state stay. Volume mixers name each stream (microphone, voice chat, echo
   reference).

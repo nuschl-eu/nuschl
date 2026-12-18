@@ -58,6 +58,7 @@ pub struct AudioInfo {
 /// with Nuschl's own playback buffer and transmit gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AudioHealth {
+    pub playout: nuschl_core::audio::AudioPlayout,
     pub clipping: bool,
     pub echo_guard: bool,
     pub double_talk: f32,
