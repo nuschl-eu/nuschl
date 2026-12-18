@@ -588,8 +588,11 @@ impl App {
                     }
                 }
                 Update::SearchResults { request, result } => self.search_results(request, result),
-                // Share links: the terminal has no menu for them yet.
-                Update::Rendered { .. } | Update::Avatar { .. } | Update::ShareLink { .. } => {}
+                // The desktop handles rich media, share links and integration pages.
+                Update::Rendered { .. }
+                | Update::Avatar { .. }
+                | Update::ShareLink { .. }
+                | Update::Link(_) => {}
             }
         }
     }
