@@ -166,7 +166,7 @@ impl Ring {
         }
     }
 
-    pub fn bars(&self) -> impl Iterator<Item = Option<u8>> + '_ {
+    pub fn bars(&self) -> impl ExactSizeIterator<Item = Option<u8>> + '_ {
         self.slots
             .iter()
             .map(|slot| (slot.packets > 0).then(|| slot.percent()))
