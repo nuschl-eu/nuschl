@@ -611,6 +611,20 @@ fn edits_deletions_typing_and_states_are_spelled_out() {
 }
 
 #[test]
+fn the_history_gap_remains_visible_after_recovery_and_newer_notes() {
+    let (mut app, _, _) = connected();
+    app.client
+        .handle(Input::HistoryLoss("History gap\u{202e} here".into()));
+    app.client.handle(Input::HistoryRecovered);
+    app.settle();
+    assert!(shows(&screen(&mut app, 110, 24).0, "History gap here"));
+    app.warn("Newer warning");
+    assert!(shows(&screen(&mut app, 110, 24).0, "Newer warning"));
+    app.notes.clear();
+    assert!(shows(&screen(&mut app, 110, 24).0, "History gap here"));
+}
+
+#[test]
 fn images_formulas_and_links_are_placeholders_and_numbers() {
     let (mut app, _, id) = connected();
     let document = MessageDocument {

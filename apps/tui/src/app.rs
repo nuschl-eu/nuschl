@@ -233,7 +233,7 @@ pub struct App {
     local_history_failed: bool,
     /// Content missing from this device's history. It stays on the note line
     /// while the line has nothing newer to say.
-    pub history_loss: Option<String>,
+    pub history_loss: Option<Note>,
     requests: u64,
     /// The requested voice bitrate (`/bitrate`).
     pub bitrate: Bitrate,
@@ -543,10 +543,8 @@ impl App {
                     }
                 }
                 Update::HistoryLoss(reason) => {
-                    // The same text stays on the line after the note expires,
-                    // so it carries the warning style from the start.
-                    self.warn(reason.clone());
-                    self.history_loss = Some(reason);
+                    self.warn(reason);
+                    self.history_loss = self.notes.back().cloned();
                 }
                 Update::HistoryRecovered => {
                     if std::mem::take(&mut self.local_history_failed) {
