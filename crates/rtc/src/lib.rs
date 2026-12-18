@@ -13,7 +13,7 @@
 //! ownership/consent, relay, or end-to-end media encryption implementation.
 
 use nuschl_core::network::{Destination, PeerPolicy};
-use nuschl_stream_quality::CAMERA;
+use nuschl_stream_quality::{CAMERA, SHARED_AUDIO_BPS, shared_audio_rate};
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
@@ -910,14 +910,18 @@ impl Peer {
         } else {
             0
         };
-        let system = if self.track_for(Purpose::SystemAudio).is_some() {
-            256_000
-        } else {
+        let system = if self.track_for(Purpose::SystemAudio).is_none() {
             0
+        } else if self.call_video_limit.is_some()
+            && microphone == 0
+            && self.track_for(Purpose::ScreenVideo).is_some()
+        {
+            shared_audio_rate(total)
+        } else {
+            SHARED_AUDIO_BPS
         };
         let audio = microphone + system;
-        // Under severe congestion, both audio roles retain proportional shares;
-        // video is shut off rather than borrowing either audio allocation.
+        // When both audio roles are present they retain proportional shares.
         let video = total.saturating_sub(audio);
         let role_rate = match purpose {
             Purpose::Microphone => microphone * total.min(audio) / audio.max(1),
@@ -1086,6 +1090,36 @@ impl Peer {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+
+    #[test]
+    fn shared_audio_leaves_room_for_video_during_an_upload_drop() {
+        let mut peer = Peer::for_call(
+            "127.0.0.1:41000".parse().unwrap(),
+            Instant::now(),
+            VideoCodec::Av1,
+            MAX_VIDEO_BYTES,
+            false,
+            true,
+        )
+        .unwrap();
+        peer.offer_publish(
+            &[Purpose::ScreenVideo, Purpose::SystemAudio],
+            SignalingId::new([42; 16]).unwrap(),
+        )
+        .unwrap();
+        for (estimate, video, audio) in [
+            (5_000_000, 3_744_000, 256_000),
+            (316_400, 126_560, 126_560),
+            (40_000, 16_000, 16_000),
+            (2_000_000, 1_344_000, 256_000),
+        ] {
+            peer.bandwidth_bps = estimate;
+            let total = estimate * 4 / 5;
+            assert_eq!(peer.rates(Purpose::ScreenVideo), (total, video, video));
+            assert_eq!(peer.rates(Purpose::SystemAudio), (total, video, audio));
+            assert_eq!(audio + video, total);
+        }
+    }
 
     #[test]
     fn a_camera_leaves_the_remaining_rate_for_a_screen() {

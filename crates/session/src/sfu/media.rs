@@ -13,7 +13,7 @@ use nuschl_ipc::rtc::{
     SFU_SUBSCRIBE_LEG as SUBSCRIBE, Track, Worker,
 };
 use nuschl_protocol::sfu::{Mode, VideoLimit};
-use nuschl_stream_quality::{QualityRequest, Throttle};
+use nuschl_stream_quality::{QualityRequest, SHARED_AUDIO_BPS, Throttle};
 use std::{
     collections::{HashMap, HashSet},
     future::pending,
@@ -46,8 +46,6 @@ const MAX_SOURCE_CHANGES: u8 = 46;
 const VIDEO: [Purpose; 2] = [Purpose::Camera, Purpose::ScreenVideo];
 /// Shared desktop audio packets queued for the RTC worker, and received ones.
 const AUDIO_QUEUE: usize = 8;
-/// Direct admission counts the system-audio reservation of `nuschl_rtc`.
-const AUDIO_BITRATE: u64 = 256_000;
 /// The RTC transport admits one audio packet per track every 2.5 ms
 /// (`nuschl_rtc::Peer::write`, its bound on the packet rate). Packets that
 /// reach the publisher together wait in its queue and leave this far apart.
@@ -1553,7 +1551,7 @@ async fn run(
                     Some(sum)
                 }
             })
-            .map(|sum| sum + source.audio.map_or(0, |_| AUDIO_BITRATE))
+            .map(|sum| sum + source.audio.map_or(0, |_| SHARED_AUDIO_BPS))
             .filter(|desired| *desired != 0);
         // Each direct leg carries the whole stream.
         if let Some(desired) = desired

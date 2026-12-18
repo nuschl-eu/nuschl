@@ -12,6 +12,34 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Name the queued message that holds up the current composer.
+pub fn waiting_status(
+    target: Option<&nuschl_client::conversation::ConversationState>,
+    selected: u32,
+    attachments: &[Attachment],
+    settings: &nuschl_session::config::ClientSettings,
+) -> String {
+    match target {
+        Some(channel) if channel.id == selected => {
+            match attachments.iter().filter(|item| !item.ready()).count() {
+                0 => "Waiting for this conversation's attachments…".into(),
+                1 => "Preparing the image…".into(),
+                count => format!("Preparing {count} images…"),
+            }
+        }
+        Some(channel) if !channel.is_direct() => {
+            format!("Waiting for attachments in #{}…", channel.name)
+        }
+        Some(channel) if let Some(peer) = &channel.direct_peer => {
+            format!(
+                "Waiting for attachments in the direct conversation with {}…",
+                crate::names::display_name(peer, settings)
+            )
+        }
+        _ => "Waiting for attachments in another conversation…".into(),
+    }
+}
+
 pub enum Attachment {
     /// Sent as its message's [`Choice`] has it prepared (see [`plan`] and
     /// [`settle`]), and prepared again from `source` when that changes.
@@ -353,55 +381,62 @@ pub fn stage(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// How long past its offer a staged copy still counts as live: the hour covers
-/// a run that crashed between staging one and offering it.
-const STALE_MARGIN: Duration = Duration::from_secs(3600);
-/// Entries one start reads, so a folder that collected many copies does not
-/// hold the window up.
+/// Allow an hour between staging an image and starting the offer.
+const STALE_AFTER: Duration =
+    crate::transfer::OFFER_LIFETIME.saturating_add(Duration::from_secs(3600));
 const ENTRIES_PER_START: usize = 20_000;
 
-/// What a pass over a staging folder took out.
+#[derive(Default)]
 pub struct Reaped {
-    /// The copies removed.
     pub copies: usize,
-    /// Their bytes.
     pub bytes: u64,
 }
 
-/// Remove the copies in a staging folder that an earlier run left behind: the
-/// ordinary files that outlive an offer by [`STALE_MARGIN`]. A run offers its
-/// copies while it runs and takes them with it, so a start finds the ones a
-/// crash left, and at most [`ENTRIES_PER_START`] of anything.
+fn stale(modified: std::io::Result<SystemTime>, now: SystemTime) -> bool {
+    modified
+        .ok()
+        .and_then(|time| now.duration_since(time).ok())
+        .is_some_and(|age| age > STALE_AFTER)
+}
+
+/// Scan a bounded number of entries at startup. Staged copies use the
+/// process ID and attachment ID as their file name.
 pub fn reap(folder: &Path) -> std::io::Result<Reaped> {
-    let old = SystemTime::now()
-        .checked_sub(crate::transfer::OFFER_LIFETIME + STALE_MARGIN)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let mut reaped = Reaped {
-        copies: 0,
-        bytes: 0,
-    };
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
+    let mut reaped = Reaped::default();
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(std::io::ErrorKind::NotADirectory.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(reaped),
         Err(error) => return Err(error),
-    };
+    }
+    let now = SystemTime::now();
+    let entries = std::fs::read_dir(folder)?;
     for entry in entries.take(ENTRIES_PER_START) {
         let Ok(entry) = entry else {
             continue;
         };
-        // `DirEntry::metadata` reads the entry itself, so a symlink is no file
-        // here and stays with whatever it points at. Staged copies are files.
+        let name = entry.file_name();
+        let Some((pid, id)) = name.to_str().and_then(|s| s.split_once('-')) else {
+            continue;
+        };
+        if ![pid, id]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        // DirEntry::metadata reads the link itself for symlinks.
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if !metadata.is_file() || metadata.modified().is_ok_and(|modified| modified >= old) {
+        if !metadata.is_file() || !stale(metadata.modified(), now) {
             continue;
         }
         if std::fs::remove_file(entry.path()).is_err() {
             continue;
         }
         reaped.copies += 1;
-        reaped.bytes += metadata.len();
+        reaped.bytes = reaped.bytes.saturating_add(metadata.len());
     }
     Ok(reaped)
 }
@@ -483,6 +518,48 @@ pub fn messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_text_names_the_conversation_holding_the_queue() {
+        use nuschl_client::conversation::ConversationState;
+        use nuschl_session::{config::ClientSettings, connection::TextTarget};
+        let settings = ClientSettings::default();
+        let channel = ConversationState::channel(2, Some(0), "general".into(), 0);
+        let mut direct =
+            ConversationState::direct(3, "alice", TextTarget::Direct(7), "alice".into());
+        let status = |target, selected| waiting_status(target, selected, &[], &settings);
+        assert_eq!(
+            status(Some(&channel), 1),
+            "Waiting for attachments in #general…"
+        );
+        assert_eq!(
+            status(Some(&channel), 2),
+            "Waiting for this conversation's attachments…"
+        );
+        assert_eq!(
+            status(None, 1),
+            "Waiting for attachments in another conversation…"
+        );
+        assert_eq!(status(Some(&direct), 1), status(None, 1));
+        direct.direct_peer = Some(nuschl_session::connection::User {
+            name: "alice".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            waiting_status(Some(&direct), 1, &[], &settings),
+            "Waiting for attachments in the direct conversation with alice…"
+        );
+        let image = Attachment::Image {
+            id: 1,
+            name: "image".into(),
+            source: Source::Bytes(Arc::default()),
+            prepared: None,
+        };
+        assert_eq!(
+            waiting_status(Some(&channel), 2, &[image], &settings),
+            "Preparing the image…"
+        );
+    }
 
     fn image(size: usize) -> String {
         format!(
@@ -809,7 +886,16 @@ mod tests {
     }
 
     #[test]
-    fn a_start_takes_the_copies_an_earlier_run_left_and_keeps_the_rest() {
+    fn cleanup_requires_a_known_age_past_the_margin() {
+        let now = SystemTime::now();
+        assert!(!stale(Err(std::io::ErrorKind::Unsupported.into()), now));
+        assert!(!stale(Ok(now + Duration::from_secs(1)), now));
+        assert!(!stale(Ok(now - STALE_AFTER), now));
+        assert!(stale(Ok(now - STALE_AFTER - Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn startup_removes_only_expired_staged_files() {
         let directory = nuschl_testkit::temp_dir();
         let offers = directory.path().join("offers");
         std::fs::create_dir_all(&offers).unwrap();
@@ -823,26 +909,32 @@ mod tests {
             .unwrap()
             .set_modified(crashed)
             .unwrap();
+        let unrelated = offers.join("1-notes");
+        std::fs::hard_link(&stale, &unrelated).unwrap();
         let live = offers.join("1-2");
         std::fs::write(&live, b"staged now").unwrap();
         std::fs::create_dir(offers.join("nested")).unwrap();
         #[cfg(unix)]
         let link = offers.join("1-3");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&live, &link).unwrap();
+        {
+            std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+            let alias = directory.path().join("alias");
+            std::os::unix::fs::symlink(&offers, &alias).unwrap();
+            assert!(reap(&alias).is_err());
+        }
 
         let reaped = reap(&offers).unwrap();
         assert_eq!(reaped.copies, 1);
         assert_eq!(reaped.bytes, b"left behind".len() as u64);
         assert!(!stale.exists());
         assert!(live.exists());
+        assert!(unrelated.exists());
         assert!(offers.join("nested").is_dir());
-        // A copy inside an offer's life stays for it, and a link is no copy.
         assert_eq!(reap(&offers).unwrap().copies, 0);
         #[cfg(unix)]
         assert!(std::fs::symlink_metadata(&link).is_ok());
 
-        // A folder that is not there has nothing to take.
         assert_eq!(reap(&directory.path().join("missing")).unwrap().copies, 0);
     }
 

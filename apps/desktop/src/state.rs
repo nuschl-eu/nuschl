@@ -170,6 +170,16 @@ pub struct ServerForm {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Outgoing {
+    /// Use the same conversation identity for delivery and the composer status.
+    fn matches_recipient(&self, channel: &nuschl_client::conversation::ConversationState) -> bool {
+        channel.is_direct() == self.private
+            && (!self.private
+                || channel.storage_key == self.context.0
+                || channel.direct_peer.as_ref().map(|peer| peer.instance) == self.context.1)
+    }
+}
+
 /// A sent message with attachments, waiting for its images to be prepared.
 struct Outgoing {
     /// The conversation, by server id and channel.
@@ -183,6 +193,33 @@ struct Outgoing {
     limits: (usize, usize),
     /// Its images' choice, as it was when the message was sent.
     choice: crate::attachments::Choice,
+}
+
+#[derive(Default)]
+struct DialogScroll {
+    handle: ScrollHandle,
+    motion: SmoothScroll,
+    drawn: bool,
+}
+
+#[derive(Default)]
+struct DialogScrolls {
+    by_id: BTreeMap<&'static str, DialogScroll>,
+}
+
+impl DialogScrolls {
+    fn open(&mut self, id: &'static str) -> (ScrollHandle, bool) {
+        let fresh = !self.by_id.contains_key(id);
+        let dialog = self.by_id.entry(id).or_default();
+        dialog.drawn = true;
+        (dialog.handle.clone(), fresh)
+    }
+
+    /// Keep covered dialogs and release closed dialogs together with their easing.
+    fn begin_frame(&mut self) {
+        self.by_id
+            .retain(|_, dialog| std::mem::take(&mut dialog.drawn));
+    }
 }
 
 pub struct Desktop {
@@ -225,14 +262,13 @@ pub struct Desktop {
     chat_motion: SmoothScroll,
     channel_motion: SmoothScroll,
     server_motion: SmoothScroll,
-    /// The open dialog's scrolling (one dialog at a time), and which dialog
-    /// this and the previous frame showed, so a newly opened one starts at the top.
-    pub modal_scroll: ScrollHandle,
-    modal_motion: SmoothScroll,
+    dialog_scrolls: std::cell::RefCell<DialogScrolls>,
+    /// Which dialog the last frame showed, so the keys and the pointer act on
+    /// the one in front.
+    pub modal_seen: std::cell::Cell<Option<&'static str>>,
     /// Lists that scroll inside the open dialog.
     pub nested: Nested,
     pub modal_shown: std::cell::Cell<Option<&'static str>>,
-    pub modal_seen: std::cell::Cell<Option<&'static str>>,
     /// The window's rounded corners this frame (chrome::corner_radii): what paints
     /// into a window corner, like a dialog's backdrop, is rounded by them.
     pub window_corners: Corners<Pixels>,
@@ -339,6 +375,10 @@ pub struct Desktop {
     pub timeline_current: std::cell::Cell<Option<crate::scrolling::Key>>,
     /// A timer to clear others' typing indicators is running.
     pub typing_timer: bool,
+    /// A timer to advance playing integration cards is running.
+    pub surface_timer: bool,
+    /// Integration cards the user hid ([`crate::integrations::SurfaceKey`]).
+    pub dismissed_surfaces: std::collections::BTreeSet<crate::integrations::SurfaceKey>,
     /// The clipboard image pasted last, and when it was last pasted.
     pasted_image: Option<(u64, std::time::Instant)>,
     drafts: BTreeMap<(String, u32), String>,
@@ -560,8 +600,7 @@ impl Desktop {
             chat_motion: SmoothScroll::default(),
             channel_motion: SmoothScroll::default(),
             server_motion: SmoothScroll::default(),
-            modal_scroll: ScrollHandle::new(),
-            modal_motion: SmoothScroll::default(),
+            dialog_scrolls: Default::default(),
             nested: Nested::default(),
             modal_shown: Default::default(),
             modal_seen: Default::default(),
@@ -627,6 +666,8 @@ impl Desktop {
             link_focus: None,
             timeline_current: Default::default(),
             typing_timer: false,
+            surface_timer: false,
+            dismissed_surfaces: Default::default(),
             acknowledged: Vec::new(),
             pasted_image: None,
             drafts: BTreeMap::new(),
@@ -1023,11 +1064,26 @@ impl Desktop {
         self.server_motion.cancel();
         self.server_scroll.scroll_to_item(slot);
     }
-    /// Direct manipulation replaces easing before the first thumb movement.
+    /// Direct manipulation replaces the easing of every dialog before the
+    /// first thumb movement.
     pub fn cancel_modal_scroll(&mut self) {
-        self.modal_motion.cancel();
+        self.cancel_dialog_scroll();
         self.nested.cancel();
     }
+    fn cancel_dialog_scroll(&mut self) {
+        for dialog in self.dialog_scrolls.get_mut().by_id.values_mut() {
+            dialog.motion.cancel();
+        }
+    }
+    pub fn dialog_scroll(&self, id: &'static str) -> (ScrollHandle, bool) {
+        self.dialog_scrolls.borrow_mut().open(id)
+    }
+
+    pub fn begin_dialog_frame(&mut self) {
+        self.modal_seen.set(self.modal_shown.take());
+        self.dialog_scrolls.get_mut().begin_frame();
+    }
+
     /// Closing the sheet retires its wheel transaction and easing.
     pub fn close_channels(&mut self) {
         if self.channels_open {
@@ -1052,14 +1108,22 @@ impl Desktop {
         let reduce_motion = cx.reduce_motion();
         match self.nested.route(list, delta, std::time::Instant::now()) {
             Scroller::List(id) => {
-                self.modal_motion.cancel();
+                self.cancel_dialog_scroll();
                 self.nested.scroll(id, event, line_height, reduce_motion);
             }
             Scroller::Dialog => {
                 self.nested.cancel_motion();
+                let Some(dialog) = self
+                    .modal_shown
+                    .get()
+                    .and_then(|id| self.dialog_scrolls.get_mut().by_id.get_mut(id))
+                else {
+                    cx.stop_propagation();
+                    return;
+                };
                 scrolling::scroll_by(
-                    &mut self.modal_motion,
-                    &self.modal_scroll,
+                    &mut dialog.motion,
+                    &dialog.handle,
                     event,
                     line_height,
                     reduce_motion,
@@ -1075,7 +1139,12 @@ impl Desktop {
             || !(self.chat_motion.active()
                 || self.channel_motion.active()
                 || self.server_motion.active()
-                || self.modal_motion.active()
+                || self
+                    .dialog_scrolls
+                    .borrow()
+                    .by_id
+                    .values()
+                    .any(|dialog| dialog.motion.active())
                 || self.nested.active())
         {
             return;
@@ -1087,11 +1156,13 @@ impl Desktop {
                 entity.update(cx, |this, cx| {
                     this.scroll_frame_pending = false;
                     this.chat_motion.shift(this.anchor.take_shift());
-                    let changed = this.chat_motion.advance(&this.scroll)
+                    let mut changed = this.chat_motion.advance(&this.scroll)
                         | this.channel_motion.advance(&this.channel_scroll)
                         | this.server_motion.advance(&this.server_scroll)
-                        | this.modal_motion.advance(&this.modal_scroll)
                         | this.nested.advance();
+                    for dialog in this.dialog_scrolls.get_mut().by_id.values_mut() {
+                        changed |= dialog.motion.advance(&dialog.handle);
+                    }
                     if changed {
                         cx.notify();
                     }
@@ -1829,7 +1900,7 @@ impl Desktop {
         let Some((server, _)) = self.selected_indices() else {
             return;
         };
-        // Text waits behind attachments still being prepared for this server.
+        // A server sends one attachment batch at a time.
         let server_id = &self.client.servers[server].id;
         if self.client.sending() || self.outgoing.iter().any(|batch| &batch.key.0 == server_id) {
             return;
@@ -1860,21 +1931,28 @@ impl Desktop {
     }
     /// What the open conversation's composer is waiting for, if anything.
     pub fn sending_status(&self) -> Option<String> {
-        let (server, _) = self.selected_indices()?;
-        let key = self.selected_key()?;
-        let preparing = self
-            .outgoing
-            .iter()
-            .filter(|batch| batch.key == key)
-            .flat_map(|batch| &batch.attachments)
-            .filter(|attachment| !attachment.ready())
-            .count();
-        match self.client.servers[server].outbox {
-            Some((sent, total)) => Some(format!("Sending {} of {total}…", sent + 1)),
-            None if preparing == 1 => Some("Preparing the image…".into()),
-            None if preparing > 1 => Some(format!("Preparing {preparing} images…")),
-            None => None,
+        let (server, selected) = self.selected_indices()?;
+        let server = &self.client.servers[server];
+        if let Some((sent, total)) = server.outbox {
+            return Some(format!("Sending {} of {total}…", sent + 1));
         }
+        // send_message admits one attachment batch per server.
+        let Some(batch) = self.outgoing.iter().find(|batch| batch.key.0 == server.id) else {
+            return self
+                .client
+                .sending()
+                .then(|| "The previous message is on its way…".into());
+        };
+        let target = server
+            .channels
+            .iter()
+            .find(|channel| channel.id == batch.key.1 && batch.matches_recipient(channel));
+        Some(crate::attachments::waiting_status(
+            target,
+            server.channels[selected].id,
+            &batch.attachments,
+            &self.settings,
+        ))
     }
     /// Ctrl+V with only an image on the clipboard attaches it. Holding the
     /// keys repeats the paste: the same image again within two seconds is ignored.
@@ -2346,12 +2424,7 @@ impl Desktop {
                         .map(|position| {
                             let target = server.message_target(position)?;
                             let channel = &server.channels[position];
-                            if channel.is_direct() != batch.private
-                                || (batch.private
-                                    && channel.storage_key != batch.context.0
-                                    && channel.direct_peer.as_ref().map(|peer| peer.instance)
-                                        != batch.context.1)
-                            {
+                            if !batch.matches_recipient(channel) {
                                 return Err(nuschl_core::model::RECIPIENT_UNAVAILABLE_NOTICE);
                             }
                             Ok(target)
@@ -2467,6 +2540,7 @@ impl Desktop {
         // conversation opens once the server names it; otherwise the stock
         // path's opens now.
         if let Some(id) = self.client.open_direct(index, session) {
+            self.reveal_channel(index, id);
             self.browse_channel(index, id, window, cx);
         }
         cx.notify();
@@ -2612,6 +2686,7 @@ impl Desktop {
         self.apply_updates(cx);
         self.sync_link_preview(cx);
         self.expire_typing(cx);
+        self.animate_surfaces(cx);
         self.flush_outgoing(cx);
         self.sync_call();
         self.sync_native_call();
@@ -2620,6 +2695,7 @@ impl Desktop {
     pub fn apply_updates(&mut self, cx: &mut Context<Self>) {
         for update in self.client.take_updates() {
             match update {
+                Update::Link(url) => cx.open_url(&url),
                 Update::BookmarksChanged => self.cache_dirty = true,
                 Update::BookmarksChangedNow => {
                     let bookmarks = self
@@ -3014,6 +3090,7 @@ impl Desktop {
                 .iter()
                 .position(|entry| entry.id == server)
         {
+            self.reveal_channel(index, channel);
             self.browse_channel(index, channel, window, cx);
         }
         if self.selected_indices().is_none() && !self.client.servers.is_empty() {
@@ -3103,5 +3180,41 @@ mod server_writes_tests {
         writes.write(&profile, 3, &[]).unwrap();
         assert!(profile.load_servers(None).unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dialog_scroll_tests {
+    use super::DialogScrolls;
+    use gpui_kit::{point, px};
+
+    #[test]
+    fn a_dialog_that_stays_behind_keeps_its_place() {
+        let mut scrolls = DialogScrolls::default();
+        let (settings, opened) = scrolls.open("server-dialog");
+        assert!(opened);
+        settings.set_offset(point(px(0.), px(-120.)));
+        scrolls.begin_frame();
+        scrolls.open("server-dialog");
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(opened);
+        prompt.set_offset(point(px(0.), px(-40.)));
+
+        scrolls.begin_frame();
+        let (settings, opened) = scrolls.open("server-dialog");
+        assert!(!opened);
+        assert_eq!(f32::from(settings.offset().y), -120.);
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(!opened);
+        assert_eq!(f32::from(prompt.offset().y), -40.);
+
+        // Close just the prompt for a frame, then reopen it.
+        scrolls.begin_frame();
+        scrolls.open("server-dialog");
+        scrolls.begin_frame();
+        let (prompt, opened) = scrolls.open("prompt-dialog");
+        assert!(opened);
+        assert_eq!(f32::from(prompt.offset().y), 0.);
+        assert_eq!(f32::from(scrolls.open("server-dialog").0.offset().y), -120.);
     }
 }
