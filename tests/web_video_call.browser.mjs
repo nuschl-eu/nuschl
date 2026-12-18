@@ -64,8 +64,8 @@ try {
 
   await hostPage.getByText("Advanced", { exact: true }).click();
   for (const [source, height, fps] of [["Camera", "180", "30"], ["Screen", "720", "15"]]) {
-    const resolution = hostPage.getByLabel(`${source} max resolution`, { exact: true });
-    const frameRate = hostPage.getByLabel(`${source} max frame rate`, { exact: true });
+    const resolution = hostPage.getByRole("combobox", { name: `${source} max resolution`, exact: true });
+    const frameRate = hostPage.getByRole("combobox", { name: `${source} max frame rate`, exact: true });
     assert.equal(await resolution.inputValue(), "");
     assert.equal(await frameRate.inputValue(), "");
     await resolution.selectOption(height);
