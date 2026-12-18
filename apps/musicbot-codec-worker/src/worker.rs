@@ -109,7 +109,9 @@ fn decode(mut input: impl Read + Send + 'static, output: &mut impl Write) -> Res
                         units: skipped,
                     });
             }
-            send(Response::Pcm { samples })
+            send(Response::Pcm {
+                samples: codec::Pcm::from_samples(&samples),
+            })
         },
     );
     if let Some(failure) = failure.into_inner() {
@@ -138,9 +140,13 @@ fn encode(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> 
     let mut id = 1;
     while let Some(request) = next(input, id)? {
         let response = match request {
-            Request::Encode { samples, bitrate }
-                if codec::valid_pcm(&samples) && (6_000..=510_000).contains(&bitrate) =>
-            {
+            Request::Encode { samples, bitrate } => {
+                let Some(samples) = samples.samples() else {
+                    return Err("invalid request for encode role".into());
+                };
+                if !(6_000..=510_000).contains(&bitrate) {
+                    return Err("invalid request for encode role".into());
+                }
                 encoder.bitrate_bps = bitrate as i32;
                 match encoder.encode(&samples, FRAME, &mut packet) {
                     Ok(length) if length > 0 && length <= packet.len() => Response::Packet {
@@ -229,7 +235,7 @@ mod tests {
     #[test]
     fn encoder_replies_match_ids_and_survive_a_state_reset() {
         let frame = || Request::Encode {
-            samples: audio(),
+            samples: codec::Pcm::from_samples(&audio()),
             bitrate: 128_000,
         };
         let mut input = messages([(1, frame()), (2, Request::Clear), (3, frame())]);
@@ -270,7 +276,7 @@ mod tests {
                 &mut messages([(
                     1,
                     Request::Encode {
-                        samples: audio(),
+                        samples: codec::Pcm::from_samples(&audio()),
                         bitrate: 128_000
                     }
                 )]),
@@ -295,7 +301,13 @@ mod tests {
         for (samples, bitrate) in [(vec![0.0; FRAME], 128_000), (audio(), 510_001)] {
             assert!(
                 encode(
-                    &mut messages([(1, Request::Encode { samples, bitrate })]),
+                    &mut messages([(
+                        1,
+                        Request::Encode {
+                            samples: codec::Pcm::from_samples(&samples),
+                            bitrate,
+                        },
+                    )]),
                     &mut Vec::new(),
                 )
                 .is_err()
@@ -369,7 +381,7 @@ mod tests {
             let Response::Pcm { samples } = &reply.payload else {
                 panic!("decoder did not return PCM");
             };
-            assert!(codec::valid_pcm(samples));
+            let samples = samples.samples().expect("one frame");
             assert!(samples.iter().any(|sample| sample.abs() > 0.01));
         }
         assert!(matches!(replies[2].payload, Response::Done));
@@ -421,11 +433,11 @@ mod tests {
             .collect()
     }
 
-    fn pcm(replies: &[Response]) -> Vec<&Vec<f32>> {
+    fn pcm(replies: &[Response]) -> Vec<Vec<f32>> {
         replies
             .iter()
             .filter_map(|reply| match reply {
-                Response::Pcm { samples } => Some(samples),
+                Response::Pcm { samples } => samples.samples(),
                 _ => None,
             })
             .collect()

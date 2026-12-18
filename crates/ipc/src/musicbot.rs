@@ -14,6 +14,7 @@
 //! codec state; request ids are checked by the parent. All roles use the
 //! existing IPC envelope/version and a stricter 64 KiB allocation bound.
 use crate::Envelope;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, Read, Write},
@@ -42,6 +43,48 @@ pub const MAX_ERROR_BYTES: usize = 512;
 pub const INPUT_PROGRESS_BYTES: u64 = 1024 * 1024;
 /// One `Progress` per 250 skipped 20 ms frames (five seconds of song).
 pub const SKIP_PROGRESS_FRAMES: u64 = 250;
+
+/// One frame of stereo PCM as base64 of little-endian `f32` samples: 10 KiB,
+/// where the same samples take 20 KiB as a JSON array, on every decode and
+/// encode frame of every player.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Pcm(String);
+
+/// The largest a [`Pcm`] is: base64 of one frame of stereo `f32`.
+pub const MAX_PCM_BYTES: usize = (FRAME * CHANNELS * 4).div_ceil(3) * 4;
+
+impl Pcm {
+    /// `samples` in the wire form.
+    pub fn from_samples(samples: &[f32]) -> Self {
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        Self(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    /// The samples, when they are one finite stereo frame: a reply is not
+    /// trusted for its length or its values.
+    pub fn samples(&self) -> Option<Vec<f32>> {
+        if self.0.len() > MAX_PCM_BYTES {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.0)
+            .ok()?;
+        if bytes.len() != FRAME * CHANNELS * 4 {
+            return None;
+        }
+        let samples: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        valid_pcm(&samples).then_some(samples)
+    }
+}
 
 /// The speech probability a frame of incoming voice needs, from a ducking
 /// sensitivity in percent (the mapping of the client's voice activation).
@@ -84,7 +127,7 @@ pub enum Request {
         skip_frames: u64,
     },
     Encode {
-        samples: Vec<f32>,
+        samples: Pcm,
         bitrate: u32,
     },
     Hear {
@@ -112,7 +155,7 @@ pub enum Stage {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     Progress { stage: Stage, units: u64 },
-    Pcm { samples: Vec<f32> },
+    Pcm { samples: Pcm },
     Packet { opus: Vec<u8> },
     Speech { active: bool },
     Ack,
@@ -542,7 +585,10 @@ impl Client {
             return Err("invalid encoder PCM".into());
         }
         let response = self
-            .request(Request::Encode { samples, bitrate })
+            .request(Request::Encode {
+                samples: Pcm::from_samples(&samples),
+                bitrate,
+            })
             .await
             .map_err(|failure| failure.to_string())?;
         match response {
@@ -908,7 +954,10 @@ async fn decode_inner(
                     break Err(error);
                 }
             }
-            Ok(Some(Ok(Response::Pcm { samples }))) if valid_pcm(&samples) => {
+            Ok(Some(Ok(Response::Pcm { samples }))) => {
+                let Some(samples) = samples.samples() else {
+                    break Err("music decoder returned invalid PCM".into());
+                };
                 if let Err(error) = check.pcm() {
                     break Err(error);
                 }
@@ -1015,6 +1064,47 @@ fn pump(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// One frame survives the wire form bit for bit and takes half the room of
+    /// a JSON array of the same samples.
+    #[test]
+    fn pcm_travels_as_base64_within_its_bound() {
+        let samples: Vec<f32> = (0..FRAME * CHANNELS)
+            .map(|index| (index as f32 / 1024.).sin())
+            .collect();
+        let pcm = Pcm::from_samples(&samples);
+        assert_eq!(pcm.0.len(), MAX_PCM_BYTES, "10 KiB");
+        assert_eq!(
+            pcm.samples()
+                .expect("one frame")
+                .iter()
+                .map(|s| s.to_bits())
+                .collect::<Vec<_>>(),
+            samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>()
+        );
+        let json = serde_json::to_string(&samples).unwrap().len();
+        assert!(
+            json > MAX_PCM_BYTES * 3 / 2,
+            "the array this replaces: {json} bytes"
+        );
+    }
+
+    /// A reply is not trusted for its length or its values.
+    #[test]
+    fn pcm_rejects_what_is_not_one_finite_frame() {
+        assert!(Pcm(String::new()).samples().is_none());
+        assert!(Pcm("not base64!".into()).samples().is_none());
+        // One sample short.
+        let short = Pcm::from_samples(&[0.; FRAME * CHANNELS - 1]);
+        assert!(short.samples().is_none());
+        // A frame with a value that is not a number.
+        let mut samples = [0.; FRAME * CHANNELS];
+        samples[7] = f32::NAN;
+        assert!(Pcm::from_samples(&samples).samples().is_none());
+        // Longer than a frame, whatever it decodes to.
+        let long = Pcm("A".repeat(MAX_PCM_BYTES + 4));
+        assert!(long.samples().is_none());
+    }
 
     #[test]
     fn messages_keep_the_codec_bound_in_both_directions() {
