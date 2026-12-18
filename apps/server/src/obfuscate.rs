@@ -79,8 +79,13 @@ mod tests {
         );
         let hidden = Addresses::new(true);
         let token = hidden.ip(v4);
-        assert!(token.starts_with("<<") && token.len() == 20, "{token}");
-        assert!(!token.contains("192"));
+        let tag = token
+            .strip_prefix("<<")
+            .unwrap()
+            .strip_suffix(">>")
+            .unwrap();
+        assert_eq!(tag.len(), 16);
+        assert!(tag.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_eq!(hidden.ip(mapped), token);
         assert_ne!(hidden.ip(other), token);
         assert_eq!(
