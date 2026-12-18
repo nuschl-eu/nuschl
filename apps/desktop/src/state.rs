@@ -93,6 +93,7 @@ pub type ServerView = ServerState;
 /// end-to-end state of its direct conversations.
 #[derive(Default)]
 pub struct ServerUi {
+    pub loss: Option<crate::loss::Loss>,
     /// Welcome document converted once, with the original HTML it belongs to.
     pub welcome: Option<(String, Document)>,
     /// End-to-end state of direct conversations, by the peer's registration number.
@@ -2614,8 +2615,41 @@ impl Desktop {
         }
         self.shortcuts.polling()
     }
-    /// Apply what the driver reported: the client decides, the desktop
-    /// follows its updates.
+    /// Sample after processing network events so the graph also advances
+    /// while the window is hidden.
+    fn sample_loss(&mut self) {
+        use crate::loss::Counts;
+        let now = monotonic_ms();
+        for server in &self.client.servers {
+            let Some(ui) = self.ui.get_mut(&server.id) else {
+                continue;
+            };
+            let Some(transport) = &server.transport else {
+                ui.loss = None;
+                continue;
+            };
+            let sent = server
+                .own_session
+                .and_then(|session| server.stats.get(&session))
+                .and_then(|stats| stats.from_client.as_ref())
+                .map(|s| Counts::new(s.good, s.late, s.lost));
+            let loss = ui.loss.get_or_insert_default();
+            loss.sample(
+                server.generation,
+                Counts::new(transport.good, transport.late, transport.lost),
+                sent,
+                now,
+            );
+            if let Some(session) = server.own_session
+                && loss.request_due(now)
+            {
+                let _ = self
+                    .driver
+                    .command(&server.id, Command::RequestStats(session));
+            }
+        }
+    }
+
     fn apply_events(&mut self, events: impl IntoIterator<Item = Event>, cx: &mut Context<Self>) {
         // A closed/replaced profile cannot keep requesting or rendering comment
         // updates. Only the explicit profile-open action creates SDK interest.
@@ -2680,6 +2714,7 @@ impl Desktop {
         // Channels sorted once a batch is applied, and edits and deletions
         // that came before their message's page.
         self.client.settle();
+        self.sample_loss();
         if forget_departed(&mut self.presences, &self.client.servers) {
             self.driver.apply_presences(self.presences.clone());
         }

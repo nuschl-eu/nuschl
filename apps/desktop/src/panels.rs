@@ -92,6 +92,76 @@ impl Panel {
     }
 }
 
+/// The loss of the last ten minutes as bars, one row per direction: each bar is
+/// one 20 s bucket, its height and colour the loss of that bucket. Buckets that
+/// hold nothing yet show as a stub, so the strip always reads as ten minutes.
+fn loss_histogram(loss: &crate::loss::Loss) -> AnyElement {
+    let strip = |ring: &crate::loss::Ring, direction: &'static str| {
+        let bars = ring.bars().collect::<Vec<_>>();
+        let picture = std::iter::repeat_n(None, crate::loss::SLOTS - bars.len())
+            .chain(bars)
+            .map(|percent| {
+                let colour = match percent.map(crate::loss::Health::of) {
+                    None => TEXT_MUTED,
+                    Some(crate::loss::Health::Good) => SUCCESS,
+                    Some(crate::loss::Health::Lossy) => WARNING,
+                    Some(crate::loss::Health::Poor) => DANGER,
+                };
+                let height = percent.map_or(2., |value| 3. + f32::from(value) * 0.25);
+                div()
+                    .w(px(6.))
+                    .h(px(height))
+                    .rounded(px(1.))
+                    .bg(color(colour))
+            });
+        div()
+            .flex()
+            .items_end()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(56.))
+                    .pb(px(2.))
+                    .text_xs()
+                    .text_color(color(TEXT_MUTED))
+                    .child(text!(direction)),
+            )
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex()
+                    .items_end()
+                    .gap(px(2.))
+                    .children(picture),
+            )
+            .child(
+                div()
+                    .w(px(40.))
+                    .pb(px(2.))
+                    .text_xs()
+                    .text_color(color(TEXT_MUTED))
+                    .child(text!(match ring.recent() {
+                        Some(percent) => format!("{percent}%"),
+                        None => "–".to_string(),
+                    })),
+            )
+    };
+    div()
+        .id("loss-histogram")
+        .role(Role::Group)
+        .aria_label(loss.label())
+        .py(px(6.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(strip(&loss.received, "Received"))
+        .child(strip(&loss.sent, "Sent"))
+        .child(div().text_xs().text_color(color(TEXT_MUTED)).child(text!(
+            "Last 10 minutes of voice, the newest bucket on the right."
+        )))
+        .into_any_element()
+}
+
 fn row(label: &'static str, value: String, index: usize) -> AnyElement {
     div()
         .flex()
@@ -481,6 +551,10 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                 let bitrate = crate::bitrate::place_line(&bitrate);
                 rows.push(row("Voice bitrate", bitrate, 12));
             }
+            let histogram = match this.ui_of(*server).and_then(|ui| ui.loss.as_ref()) {
+                Some(loss) => div().px_6().child(loss_histogram(loss)).into_any_element(),
+                None => div().into_any_element(),
+            };
             (
                 "Connection".into(),
                 560.,
@@ -489,6 +563,7 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                     .pb_6()
                     .flex()
                     .flex_col()
+                    .child(histogram)
                     .children(rows)
                     .into_any_element(),
             )

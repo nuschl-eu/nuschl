@@ -26,6 +26,7 @@ mod images;
 mod integrations;
 mod layout;
 mod link_preview;
+mod loss;
 mod math;
 mod menus;
 mod motion;

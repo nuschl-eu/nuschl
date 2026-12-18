@@ -9,6 +9,7 @@ use crate::{
     assets::icon,
     dialogs::{Tone, mix, modal, styled_button},
     layout,
+    loss::Health,
     motion::Ease,
     state::{Desktop, ServerView, Status},
     theme::*,
@@ -506,7 +507,24 @@ pub fn card(
     cx: &mut Context<Desktop>,
 ) -> Option<AnyElement> {
     let (rows, heading, connected) = shown(places)?;
-    let text = summary(rows.iter().copied());
+    // The worst loss among the servers shown, and that server: the signal takes
+    // its colour from the loss and opens its connection info.
+    let worst = rows
+        .iter()
+        .filter_map(|place| Some((place, this.ui.get(&place.target.server)?.loss.as_ref()?)))
+        .max_by_key(|(_, loss)| loss.health());
+    let signal = match worst.map(|(_, loss)| loss.health()) {
+        Some(Health::Lossy) => (WARNING, "Voice quality: some packet loss"),
+        Some(Health::Poor) => (DANGER, "Voice quality: heavy packet loss"),
+        Some(Health::Good) => (SUCCESS, "Voice quality: good"),
+        None if connected => (SUCCESS, "Voice connected"),
+        None => (TEXT_MUTED, "Voice not connected"),
+    };
+    let open = worst.map(|(place, _)| place.target.clone());
+    let text = match worst.map(|(_, loss)| loss.label()) {
+        Some(loss) => format!("{} {loss}", summary(rows.iter().copied())),
+        None => summary(rows.iter().copied()),
+    };
     let rows = rows
         .into_iter()
         .map(|place| {
@@ -620,11 +638,29 @@ pub fn card(
             .child(
                 layout::row()
                     .items_center()
-                    .child(layout::fixed().child(icon(
-                        "signal",
-                        18.,
-                        color(if connected { SUCCESS } else { TEXT_MUTED }),
-                    )))
+                    .child(layout::fixed().child(match open {
+                        Some(target) => crate::dialogs::icon_button(
+                            "voice-signal",
+                            "signal",
+                            signal.1,
+                            signal.0,
+                            None,
+                            move |this, _, cx| {
+                                if let Some(index) = target.resolve(&this.client) {
+                                    this.panel = Some(crate::panels::Panel::Connection {
+                                        server: index,
+                                        origin: crate::menus::ActionOrigin::capture(
+                                            &this.client.servers[index],
+                                            crate::menus::MenuTarget::Server,
+                                        ),
+                                    });
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        ),
+                        None => icon("signal", 18., color(signal.0)).into_any_element(),
+                    }))
                     .child(
                         div()
                             .min_w_0()
