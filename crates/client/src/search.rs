@@ -132,7 +132,7 @@ impl Client {
             };
             let (snippet, highlights) = snippet(&hit.message.body, &query);
             let author = names::author(&hit.message.author, server.users.values(), peer);
-            let author = names::author_name(&hit.message.author, author, names).to_string();
+            let author = names::author_name(&hit.message.author, author, names);
             out.push(Hit {
                 server: server.id.clone(),
                 storage_key: key,

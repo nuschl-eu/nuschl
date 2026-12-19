@@ -249,7 +249,7 @@ impl Desktop {
             .filter(|_| picked)
             .and_then(|index| self.client.servers[index].users.get(&item.session));
         let name = user.map_or_else(String::new, |user| {
-            crate::names::display_name(user, &self.settings).to_string()
+            crate::names::display_name(user, &self.settings)
         });
         let image = index
             .and_then(|index| crate::view::avatar_image(self, &self.client.servers[index], user));

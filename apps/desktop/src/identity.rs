@@ -368,7 +368,7 @@ pub fn check(this: &mut Desktop, server: usize, user_id: u32, direct: bool) {
         .servers
         .get(server)
         .and_then(|state| state.online(user_id))
-        .map(|user| user.name.clone());
+        .map(|user| nuschl_core::text::clean_name(&user.name));
     this.run(
         server,
         Command::Identity(IdentityCommand::Check {

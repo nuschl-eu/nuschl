@@ -2987,7 +2987,7 @@ impl Desktop {
             users
                 .values()
                 .find(|user| user.user_id == Some(user_id))
-                .map(|user| user.name.clone())
+                .map(|user| nuschl_core::text::clean_name(&user.name))
         };
         let alarmed = ui.identity.alarm.is_some();
         if let Some(notice) = ui.identity.apply_named(event, name) {

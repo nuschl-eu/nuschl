@@ -1090,7 +1090,7 @@ impl Desktop {
                 else {
                     return entries;
                 };
-                let name = display_name(&user, &self.settings).to_string();
+                let name = display_name(&user, &self.settings);
                 let mine = own == Some(session);
                 let channel = user.channel;
                 let registered = user.user_id.filter(|_| !mine);
@@ -1800,20 +1800,11 @@ impl Desktop {
 
     pub fn channel_url(&self, server: usize, channel: u32) -> Option<String> {
         let server = self.client.servers.get(server)?;
-        let mut path = Vec::new();
-        let mut current = Some(channel);
-        while let Some(id) = current.filter(|id| *id != 0) {
-            let view = server
-                .channels
-                .iter()
-                .find(|entry| entry.target == TextTarget::Channel(id))?;
-            path.push(nuschl_core::percent::encode(&view.name, ""));
-            current = view.parent;
-            if path.len() > 64 {
-                return None;
-            }
-        }
-        path.reverse();
+        let path: Vec<_> = server
+            .channel_path(channel)?
+            .iter()
+            .map(|name| nuschl_core::percent::encode(name, ""))
+            .collect();
         let host = if server.bookmark.host.contains(':') {
             format!("[{}]", server.bookmark.host)
         } else {
@@ -1926,7 +1917,12 @@ impl Desktop {
         origin.with_scope(self, |this| {
             let read = |input: &Entity<InputState>| input.read(cx).value().to_string();
             let edit = ChannelEdit {
-                name: Some(read(&name).trim().to_string()).filter(|name| !name.is_empty()),
+                name: Some(read(&name).trim().to_string()).filter(|name| {
+                    !name.is_empty()
+                        && this.client.servers[server].channels.iter().any(|view| {
+                            view.target == TextTarget::Channel(channel) && view.name != *name
+                        })
+                }),
                 description: Some(read(&description)),
                 position: read(&position).trim().parse().ok(),
                 max_users: read(&max_users).trim().parse().ok(),
@@ -2051,7 +2047,7 @@ fn people_entries(
             },
         ));
     }
-    let name = user.name.clone();
+    let name = nuschl_core::text::clean_name(&user.name);
     entries.push(local_item(
         "Set nickname…",
         "pencil",

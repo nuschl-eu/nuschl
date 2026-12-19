@@ -510,7 +510,7 @@ impl ServerState {
                 .channels
                 .iter()
                 .find(|view| view.target == TextTarget::Channel(current))?;
-            path.push(view.name.clone());
+            path.push(view.channel_name().to_owned());
             current = view.parent?;
             if path.len() > 64 {
                 return None;
@@ -669,7 +669,7 @@ impl ServerState {
             .typing_now(now_ms)
             .filter(|session| Some(*session) != self.own_session)
             .filter_map(|session| self.users.get(&session))
-            .map(|user| crate::names::display_name(user, names).to_string())
+            .map(|user| crate::names::display_name(user, names))
             .collect();
         shown.sort_by_key(|name| name.to_lowercase());
         match shown.as_slice() {

@@ -236,9 +236,10 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                     2,
                 ),
             ];
-            let shown_name = crate::names::display_name(user, &this.settings).to_string();
-            if shown_name != user.name {
-                rows.push(row("Name on the server", user.name.clone(), 14));
+            let shown_name = crate::names::display_name(user, &this.settings);
+            let real = nuschl_core::text::clean_name(&user.name);
+            if shown_name != real {
+                rows.push(row("Name on the server", real, 14));
             }
             if let Some(added) = this.settings.friend(user.certificate_hash.as_deref()) {
                 rows.push(row(
@@ -564,8 +565,13 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                             )
                             .child(
                                 div().flex_1().min_w_0().truncate().child(
-                                    text!(user.name.clone().unwrap_or_default())
-                                        .with_id(("registered-name", position)),
+                                    text!(
+                                        user.name
+                                            .as_deref()
+                                            .map(nuschl_core::text::clean_name)
+                                            .unwrap_or_default()
+                                    )
+                                    .with_id(("registered-name", position)),
                                 ),
                             )
                             .child(
@@ -654,7 +660,7 @@ pub fn panel(this: &Desktop, cx: &mut Context<Desktop>) -> Option<AnyElement> {
                     .children(rows.iter().take(1000).map(|row| {
                         let ban = &row.value;
                         let detail = [
-                            ban.name.clone(),
+                            ban.name.as_deref().map(nuschl_core::text::clean_name),
                             ban.reason.clone(),
                             ban.start.clone(),
                             ban.duration

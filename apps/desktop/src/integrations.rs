@@ -112,7 +112,10 @@ pub(crate) fn describe(this: &Desktop, index: usize, entry: &ReceivedSurface) ->
         .servers
         .get(index)
         .and_then(|server| server.users.get(&entry.sender))
-        .map_or("Integration", |user| user.name.as_str());
+        .map_or_else(
+            || "Integration".to_string(),
+            |user| nuschl_core::text::clean_name(&user.name),
+        );
     let title = entry.surface.nodes.iter().find_map(|node| match node {
         Node::Text {
             style: Style::Title,
@@ -142,8 +145,10 @@ fn card(
         .servers
         .get(index)
         .and_then(|server| server.users.get(&entry.sender))
-        .map_or("Integration", |user| user.name.as_str())
-        .to_owned();
+        .map_or_else(
+            || "Integration".to_string(),
+            |user| nuschl_core::text::clean_name(&user.name),
+        );
     let title = surface.nodes.iter().find_map(|node| match node {
         Node::Text {
             style: Style::Title,

@@ -252,8 +252,9 @@ pub fn selected_index(selected: Option<&(String, Target)>, items: &[Item]) -> us
 /// own name behind a nickname.
 fn person(user: &User, names: &impl Names) -> (String, String) {
     let name = names::display_name(user, names);
-    let real = if name == user.name { "" } else { &user.name };
-    (name.to_string(), real.to_string())
+    let real = nuschl_core::text::clean_name(&user.name);
+    let alias = if name == real { String::new() } else { real };
+    (name, alias)
 }
 
 /// One server's channel names and parents, for paths.
