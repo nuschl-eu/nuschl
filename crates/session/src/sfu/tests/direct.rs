@@ -566,10 +566,9 @@ async fn native_video_follows_the_upload_and_relay_only_stays_relayed() {
 }
 
 /// Shared audio takes the direct leg with the screen: while both endpoints are
-/// direct, the viewer receives 25 consecutive audio packets. A switch of path
-/// can lose the packets in flight on the old one, and a busy host can send the
-/// call back to the SFU; either starts the count again. A process runs two RTC
-/// workers, so the second viewer's leg is the RTC worker's own test.
+/// direct, the viewer receives the picture and 25 consecutive audio packets.
+/// A switch of path starts the count again. A process runs two RTC workers,
+/// so the second viewer's leg is the RTC worker's own test.
 #[tokio::test]
 async fn shared_audio_follows_the_screen_onto_the_direct_leg() {
     let _media = MEDIA_TEST.lock().await;
@@ -625,20 +624,22 @@ async fn shared_audio_follows_the_screen_onto_the_direct_leg() {
     let mut viewer = viewer.into_media(options(None)).await.unwrap();
     let picture = picture();
     let packet = |n: u64| [nuschl_core::audio::SILENT_OPUS.as_slice(), &n.to_be_bytes()].concat();
-    let mut video = tokio::time::interval(Duration::from_millis(33));
+    // The viewer requests the 720p15 screen tier.
+    let mut video = tokio::time::interval(Duration::from_secs_f64(1. / 15.));
     let mut audio = tokio::time::interval(Duration::from_millis(20));
     video.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     audio.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut ready, mut timestamp, mut sent) = (false, 0, 0_u64);
     let mut routes = [None; 2];
-    // The consecutive packets the viewer received while both endpoints were direct.
-    let mut direct = Vec::new();
+    let mut consecutive = 0;
+    let mut expected = None;
+    let mut screen = false;
     timeout(Duration::from_secs(60), async {
-        while direct.len() < 25 {
+        while consecutive < 25 {
             let both_direct = routes == [Some(Route::Direct); 2];
             let (index, event) = tokio::select! {
                 _ = video.tick(), if ready => {
-                    timestamp += 2970;
+                    timestamp += 6000;
                     if let Err(error) = publisher.send_source_frame(Purpose::ScreenVideo, timestamp, true, picture.clone()) {
                         let terminal = timeout(HANDSHAKE, async {
                             while let Some(event) = publisher.next().await {
@@ -663,23 +664,35 @@ async fn shared_audio_follows_the_screen_onto_the_direct_leg() {
             match event.unwrap().unwrap() {
                 MediaEvent::SourceReady { purpose: Purpose::ScreenVideo } => ready = true,
                 MediaEvent::Route(route) => {
+                    // Supply a fresh upload sample for this audio routing test.
+                    // The upload and relay-only test exercises live probing and throttling.
+                    if index == 0 && route == Route::Sfu(Reason::Measuring) {
+                        publisher.upload_estimate(2_000_000).await;
+                    }
                     routes[index] = Some(route);
-                    direct.clear();
+                    consecutive = 0;
+                    screen = false;
                 }
-                MediaEvent::Frame { publisher: sender, purpose: Purpose::SystemAudio, data, .. } if both_direct => {
+                MediaEvent::Frame { publisher: sender, purpose: Purpose::ScreenVideo, data, .. } if both_direct => {
+                    assert_eq!(sender, from);
+                    assert_eq!(data, picture);
+                    screen = true;
+                }
+                MediaEvent::Frame { publisher: sender, purpose: Purpose::SystemAudio, data, .. } if both_direct && screen => {
                     assert_eq!(sender, from);
                     let number = u64::from_be_bytes(data[data.len() - 8..].try_into().unwrap());
-                    if direct.last().is_some_and(|&last| number != last + 1) {
-                        direct.clear();
+                    if expected != Some(number) {
+                        consecutive = 0;
                     }
-                    direct.push(number);
+                    expected = Some(number + 1);
+                    consecutive += 1;
                 }
                 _ => {}
             }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("routes {routes:?}, {} consecutive audio packets over the direct leg", direct.len()));
+    .unwrap_or_else(|_| panic!("routes {routes:?}, screen={screen}, {consecutive} consecutive audio packets over the direct leg"));
     publisher.stop().await.unwrap();
     viewer.stop().await.unwrap();
 }

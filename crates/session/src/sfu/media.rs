@@ -194,6 +194,8 @@ enum Input {
     ThrottleDirect(u64),
     #[cfg(test)]
     SlowPublish(Duration),
+    #[cfg(test)]
+    UploadEstimate(u64),
 }
 
 struct Audio {
@@ -453,6 +455,16 @@ impl Media {
     #[cfg(test)]
     pub(super) async fn slow_publish(&self, delay: Duration) {
         assert!(self.input.send(Input::SlowPublish(delay)).await.is_ok());
+    }
+
+    #[cfg(test)]
+    pub(super) async fn upload_estimate(&self, bitrate: u64) {
+        assert!(
+            self.input
+                .send(Input::UploadEstimate(bitrate))
+                .await
+                .is_ok()
+        );
     }
 
     #[cfg(test)]
@@ -1295,6 +1307,11 @@ async fn run(
                     for attempt in direct.iter_mut().flat_map(|direct| &mut direct.legs) {
                         attempt.transport.throttle = Some(Shaper::new(rate));
                     }
+                }
+                #[cfg(test)]
+                Some(Input::UploadEstimate(bitrate)) => {
+                    let leg = publish.as_mut().expect("active publisher");
+                    leg.bandwidth = Some((Instant::now(), bitrate));
                 }
                 #[cfg(test)]
                 Some(Input::SlowPublish(delay)) => {
